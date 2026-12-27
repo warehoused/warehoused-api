@@ -1,0 +1,119 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { Inject, Injectable, Logger } from '@nestjs/common';
+import { asc, eq } from 'drizzle-orm';
+import { entitySchemas, type DeviceCommandBody, type EntityMap, type EntityType, type ShipmentDto, type StockLineDto, type TaskDto, type VisitDto } from '@warehoused/contracts';
+import { DB, type Database, type Tx } from './db.js';
+import { outbox, processed } from './schema.js';
+
+/**
+ * Everything modules tell each other. Names carry a version: a breaking change
+ * is a new name published next to the old one.
+ */
+export interface DomainEvents {
+  'entity.changed.v1': { [K in EntityType]: { entity: K; data: EntityMap[K] } }[EntityType];
+  'device.command.v1': DeviceCommandBody;
+  'shipment.created.v1': { shipment: ShipmentDto };
+  'shipment.allocated.v1': { shipmentId: string; truckId: string; pallets: number; weightKg: number };
+  'shipment.confirmed.v1': { shipment: ShipmentDto };
+  'shipment.hold_changed.v1': { shipmentId: string; held: boolean };
+  'shipment.delivered.v1': { shipmentId: string; truckId: string };
+  'visit.changed.v1': { visit: VisitDto; nextSiteId: string | null };
+  'visit.docked.v1': { visit: VisitDto };
+  'task.completed.v1': { task: TaskDto };
+  'pallet.move_requested.v1': { task: Pick<TaskDto, 'siteId' | 'palletId' | 'from' | 'to' | 'look'> };
+  'stock.level.v1': { line: StockLineDto };
+  'dock.blocked.v1': { siteId: string; dockId: string; name: string; blocked: boolean };
+  'forklift.fault.v1': { siteId: string; forkliftId: string; fault: boolean };
+  'forklift.battery.v1': { siteId: string; forkliftId: string; battery: number; low: boolean };
+}
+export type EventName = keyof DomainEvents;
+type Handler<K extends EventName> = (payload: DomainEvents[K], tx: Tx) => Promise<void>;
+
+/** Swap this for a NATS or Kafka publisher when a module leaves the process. */
+export abstract class EventBus {
+  abstract on<K extends EventName>(type: K, handler: string, fn: Handler<K>): void;
+  abstract drain(): Promise<void>;
+}
+
+export const correlation = new AsyncLocalStorage<string>();
+
+/** Records an event in the caller's transaction, so it exists only if the change does. */
+export async function emit<K extends EventName>(tx: Tx, type: K, payload: DomainEvents[K]) {
+  await tx.insert(outbox).values({ type, payload, correlationId: correlation.getStore() ?? null });
+}
+export async function changed<K extends EntityType>(tx: Tx, entity: K, row: unknown) {
+  const data = entitySchemas[entity].parse(row) as EntityMap[K];
+  await emit(tx, 'entity.changed.v1', { entity, data } as DomainEvents['entity.changed.v1']);
+  return data;
+}
+export const command = (tx: Tx, body: DeviceCommandBody) => emit(tx, 'device.command.v1', body);
+
+@Injectable()
+export class InProcessBus extends EventBus {
+  private readonly log = new Logger('EventBus');
+  private readonly handlers = new Map<string, { name: string; fn: Handler<never> }[]>();
+
+  constructor(@Inject(DB) private readonly database: Database) { super(); }
+
+  on<K extends EventName>(type: K, name: string, fn: Handler<K>) {
+    const list = this.handlers.get(type) ?? [];
+    if (list.some((h) => h.name === name)) throw new Error(`Handler ${name} is already registered for ${type}`);
+    this.handlers.set(type, [...list, { name, fn: fn as Handler<never> }]);
+  }
+
+  /** Delivers pending events in order, including the ones their handlers add. */
+  async drain() {
+    for (;;) {
+      const batch = await this.database.db.select().from(outbox).where(eq(outbox.done, false)).orderBy(asc(outbox.id)).limit(100);
+      if (!batch.length) return;
+      for (const event of batch) {
+        const errors: string[] = [];
+        for (const handler of this.handlers.get(event.type) ?? []) {
+          const error = await this.deliver(event.id, handler, event.payload);
+          if (error) errors.push(`${handler.name}: ${error}`);
+        }
+        await this.database.db.update(outbox).set({ done: true, error: errors.join('; ') || null }).where(eq(outbox.id, event.id));
+      }
+    }
+  }
+
+  private async deliver(eventId: number, handler: { name: string; fn: Handler<never> }, payload: unknown) {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        await this.database.db.transaction(async (tx) => {
+          // One row per handler and event makes redelivery harmless.
+          const first = await tx.insert(processed).values({ handler: handler.name, eventId }).onConflictDoNothing().returning();
+          if (first.length) await handler.fn(payload as never, tx);
+        });
+        return null;
+      } catch (err) {
+        if (attempt < 3) continue;
+        this.log.error(`${handler.name} failed on event ${eventId}: ${err instanceof Error ? err.stack : err}`);
+        return err instanceof Error ? err.message : String(err);
+      }
+    }
+  }
+}
+
+/**
+ * Runs one change at a time: transaction first, then the events it caused.
+ * Yard decisions such as "which dock is free" depend on that order.
+ */
+@Injectable()
+export class UnitOfWork {
+  private tail: Promise<unknown> = Promise.resolve();
+  constructor(@Inject(DB) private readonly database: Database, @Inject(EventBus) private readonly bus: EventBus) {}
+
+  run<T>(fn: (tx: Tx) => Promise<T>): Promise<T> {
+    return this.exclusive(async () => {
+      const result = await this.database.db.transaction(fn);
+      await this.bus.drain();
+      return result;
+    });
+  }
+  exclusive<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.tail.then(fn, fn);
+    this.tail = next.catch(() => undefined);
+    return next;
+  }
+}

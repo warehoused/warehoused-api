@@ -1,0 +1,47 @@
+import { randomBytes } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+
+export interface Config {
+  production: boolean;
+  port: number;
+  host: string;
+  databaseUrl: string | null;
+  /** Folder for the embedded database and generated secrets. null keeps everything in memory. */
+  dataDir: string | null;
+  jwtSecret: string;
+  webOrigins: string[];
+  demo: boolean;
+  /** Number of reverse proxies in front of the API whose forwarded address is trusted. */
+  trustProxy: number;
+}
+
+export const CONFIG = Symbol('CONFIG');
+
+export function loadConfig(env = process.env): Config {
+  const production = env.NODE_ENV === 'production';
+  const dataDir = env.DATA_DIR ?? '.data';
+  mkdirSync(dataDir, { recursive: true });
+  let jwtSecret = env.JWT_SECRET;
+  if (production) {
+    if (!jwtSecret || jwtSecret.length < 32) throw new Error('JWT_SECRET must be set to at least 32 characters in production');
+    if (!env.DATABASE_URL) throw new Error('DATABASE_URL must be set in production');
+    if (!env.WEB_ORIGINS) throw new Error('WEB_ORIGINS must be set in production');
+  }
+  if (!jwtSecret) {
+    const file = join(dataDir, 'jwt-secret');
+    if (!existsSync(file)) writeFileSync(file, randomBytes(48).toString('base64url'), { mode: 0o600 });
+    jwtSecret = readFileSync(file, 'utf8').trim();
+  }
+  return {
+    production,
+    port: Number(env.PORT ?? 4000),
+    host: env.HOST ?? (production ? '0.0.0.0' : '127.0.0.1'),
+    databaseUrl: env.DATABASE_URL ?? null,
+    dataDir,
+    jwtSecret,
+    webOrigins: (env.WEB_ORIGINS ?? 'http://localhost:5180,http://127.0.0.1:5180').split(',').map((s) => s.trim()),
+    demo: env.DEMO_MODE ? env.DEMO_MODE === 'true' : !production,
+    trustProxy: Number(env.TRUST_PROXY ?? 0),
+  };
+}

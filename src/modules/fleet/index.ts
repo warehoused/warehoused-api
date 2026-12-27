@@ -1,0 +1,255 @@
+import { randomUUID } from 'node:crypto';
+import { Controller, Get, HttpCode, Inject, Injectable, Module, Param, Post } from '@nestjs/common';
+import { ApiTags } from '@nestjs/swagger';
+import { and, asc, eq, inArray, sql } from 'drizzle-orm';
+import { z } from 'zod';
+import {
+  DispatchForkliftBody, ForkliftDto, parseDockId, SITE_LAYOUTS, siteLayout, Suggestion, TaskDto, TruckDto, VersionBody, type Spot, type UserDto, type VisitDto,
+} from '@warehoused/contracts';
+import { Commands } from '../../platform/commands.js';
+import { DB, type Database, type Tx } from '../../platform/db.js';
+import { DeviceEvents } from '../../platform/device-events.js';
+import { assertVersion, conflict, notFound } from '../../platform/errors.js';
+import { changed, command, emit, EventBus } from '../../platform/events.js';
+import { assertSite, canSee, CurrentUser, IdempotencyKey, Route, ZodBody } from '../../platform/http.js';
+import { Positions } from '../../platform/positions.js';
+import { InventoryModule, InventoryService } from '../inventory/index.js';
+import { ShipmentsModule, ShipmentsService } from '../shipments/index.js';
+import { forklifts, tasks, trucks } from './schema.js';
+import { suggestForklifts } from './suggest.js';
+
+const MAX_PER_DOCK = 2;
+
+/** Trucks, forklifts and the pallet moves they carry out. */
+@Injectable()
+export class FleetService {
+  constructor(
+    @Inject(DB) private readonly database: Database, @Inject(Positions) private readonly positions: Positions,
+    @Inject(InventoryService) private readonly inventory: InventoryService, @Inject(ShipmentsService) private readonly shipments: ShipmentsService,
+    @Inject(EventBus) bus: EventBus, @Inject(DeviceEvents) devices: DeviceEvents,
+  ) {
+    devices.handle('truck.inbound', async (e, tx) => {
+      const s = await this.shipments.openForTruck(tx, e.truckId);
+      const expected = s && (s.status === 'in_transit' ? s.destSiteId : s.originSiteId);
+      if (!s || expected !== e.siteId) throw conflict(`${e.truckId} has no business at ${e.siteId}`);
+      await this.saveTruck(tx, e.truckId, { status: 'en_route', siteId: e.siteId });
+    });
+    devices.handle('pallet.scanned', (e, tx) => this.completeTask(tx, e.taskId, e.forkliftId));
+    devices.handle('forklift.charging', async (e, tx) => {
+      const f = await this.forklift(tx, e.forkliftId);
+      if (f.status !== 'idle' && f.status !== 'recalled') throw conflict(`${f.id} is ${f.status}`);
+      await this.saveForklift(tx, f.id, { status: 'charging' });
+    });
+    devices.handle('forklift.charged', async (e, tx) => {
+      const f = await this.forklift(tx, e.forkliftId);
+      if (f.status !== 'charging') throw conflict(`${f.id} is ${f.status}`);
+      await this.saveForklift(tx, f.id, { status: 'idle' });
+      await this.schedule(tx, f.siteId);
+    });
+    devices.handle('forklift.repaired', async (e, tx) => {
+      const f = await this.forklift(tx, e.forkliftId);
+      if (f.status !== 'fault') throw conflict(`${f.id} is ${f.status}`);
+      await this.saveForklift(tx, f.id, { status: 'idle' });
+      await emit(tx, 'forklift.fault.v1', { siteId: f.siteId, forkliftId: f.id, fault: false });
+      await this.schedule(tx, f.siteId);
+    });
+    bus.on('shipment.confirmed.v1', 'fleet.shipment', async ({ shipment }, tx) => { await this.saveTruck(tx, shipment.truckId, { shipmentId: shipment.id }); });
+    bus.on('visit.changed.v1', 'fleet.visit', async ({ visit, nextSiteId }, tx) => {
+      const status = ({ queued: 'queued', assigned: 'docking', docked: visit.purpose === 'load' ? 'loading' : 'unloading', complete: 'departing', departed: visit.purpose === 'load' ? 'in_transit' : 'off_site' } as const)[visit.state];
+      const truck = await this.truck(tx, visit.truckId);
+      const siteId = visit.state === 'departed' ? nextSiteId : visit.siteId;
+      if (truck.status === status && truck.siteId === siteId) return;
+      await this.saveTruck(tx, truck.id, { status, siteId });
+    });
+    bus.on('shipment.delivered.v1', 'fleet.delivered', async ({ truckId }, tx) => {
+      const truck = await this.truck(tx, truckId);
+      await this.saveTruck(tx, truckId, truck.status === 'in_transit' ? { shipmentId: null, status: 'off_site', siteId: null } : { shipmentId: null });
+    });
+    bus.on('visit.docked.v1', 'fleet.docked', ({ visit }, tx) => this.createTasks(tx, visit));
+    bus.on('pallet.move_requested.v1', 'fleet.move', async ({ task }, tx) => {
+      const [row] = await tx.insert(tasks).values({ id: randomUUID(), kind: 'move', ...task }).returning();
+      await changed(tx, 'task', row);
+      await this.schedule(tx, task.siteId);
+    });
+    bus.on('shipment.hold_changed.v1', 'fleet.hold', async ({ shipmentId, held }, tx) => {
+      const rows = await tx.update(tasks).set({ held }).where(and(eq(tasks.shipmentId, shipmentId), eq(tasks.status, 'pending'))).returning();
+      if (!held && rows[0]) await this.schedule(tx, rows[0].siteId);
+    });
+  }
+
+  // ---------------------------------------------------------- state
+  private async truck(tx: Tx, id: string) {
+    const [row] = await tx.select().from(trucks).where(eq(trucks.id, id));
+    if (!row) throw notFound('Truck', id);
+    return row;
+  }
+  private async forklift(tx: Tx, id: string) {
+    const [row] = await tx.select().from(forklifts).where(eq(forklifts.id, id));
+    if (!row) throw notFound('Forklift', id);
+    return row;
+  }
+  private async saveTruck(tx: Tx, id: string, patch: Partial<typeof trucks.$inferSelect>) {
+    const [row] = await tx.update(trucks).set({ ...patch, version: sql`${trucks.version} + 1` }).where(eq(trucks.id, id)).returning();
+    if (!row) throw notFound('Truck', id);
+    await changed(tx, 'truck', row);
+  }
+  private async saveForklift(tx: Tx, id: string, patch: Partial<typeof forklifts.$inferSelect>) {
+    const [row] = await tx.update(forklifts).set({ ...patch, version: sql`${forklifts.version} + 1` }).where(eq(forklifts.id, id)).returning();
+    await changed(tx, 'forklift', row);
+    return row!;
+  }
+  private async saveTask(tx: Tx, id: string, patch: Partial<typeof tasks.$inferSelect>) {
+    const [row] = await tx.update(tasks).set({ ...patch, version: sql`${tasks.version} + 1` }).where(eq(tasks.id, id)).returning();
+    return changed(tx, 'task', row);
+  }
+
+  // ---------------------------------------------------------- work
+  private async createTasks(tx: Tx, visit: VisitDto) {
+    const dock: Spot = { type: 'dock', dockId: visit.dockId! };
+    const door: Spot = { type: 'door', dockId: visit.dockId! };
+    const held = (await this.shipments.get(tx, visit.shipmentId)).held;
+    for (const p of await this.inventory.forShipment(tx, visit.shipmentId)) {
+      const [row] = await tx.insert(tasks).values({
+        id: randomUUID(), siteId: visit.siteId, kind: visit.purpose, held, palletId: p.id, shipmentId: visit.shipmentId, truckId: visit.truckId, dockId: visit.dockId,
+        from: visit.purpose === 'load' ? door : dock, to: visit.purpose === 'load' ? dock : door, look: p.look,
+      }).returning();
+      await changed(tx, 'task', row);
+    }
+    await this.schedule(tx, visit.siteId);
+  }
+
+  /** Pairs waiting pallets with free forklifts. Forklifts sent to a dock by an operator serve it first. */
+  private async schedule(tx: Tx, siteId: string) {
+    const pending = await tx.select().from(tasks).where(and(eq(tasks.siteId, siteId), eq(tasks.status, 'pending'), eq(tasks.held, false))).orderBy(asc(tasks.seq));
+    if (!pending.length) return;
+    const free = await tx.select().from(forklifts).where(and(eq(forklifts.siteId, siteId), eq(forklifts.status, 'idle'))).orderBy(asc(forklifts.id));
+    const active = await tx.select().from(tasks).where(and(eq(tasks.siteId, siteId), eq(tasks.status, 'assigned')));
+    const load = new Map<string, number>();
+    for (const t of active) if (t.dockId) load.set(t.dockId, (load.get(t.dockId) ?? 0) + 1);
+
+    const assign = async (task: (typeof pending)[number], forklift: (typeof free)[number]) => {
+      pending.splice(pending.indexOf(task), 1);
+      free.splice(free.indexOf(forklift), 1);
+      if (task.dockId) load.set(task.dockId, (load.get(task.dockId) ?? 0) + 1);
+      const dto = await this.saveTask(tx, task.id, { status: 'assigned', forkliftId: forklift.id });
+      await this.saveForklift(tx, forklift.id, { status: 'working', taskId: task.id });
+      await command(tx, { type: 'forklift.task', forkliftId: forklift.id, task: dto });
+    };
+    for (const f of [...free]) {
+      const task = f.dockId && pending.find((t) => t.dockId === f.dockId);
+      if (task) await assign(task, f);
+    }
+    while (pending.length && free.length) {
+      // Trucks with no forklift yet come first, then second helpers.
+      const task = pending.map((t) => ({ t, n: t.dockId ? load.get(t.dockId) ?? 0 : 0 })).filter((x) => x.n < MAX_PER_DOCK).sort((a, b) => a.n - b.n)[0]?.t;
+      if (!task) return;
+      const near = task.dockId ?? (task.from.type === 'slot' ? (task.to as { dockId?: string }).dockId : (task.from as { dockId?: string }).dockId);
+      const ranked = near ? suggestForklifts(free.map((f) => ForkliftDto.parse(f)), near, this.where) : [];
+      const best = free.find((f) => f.id === ranked[0]?.id) ?? free[0]!;
+      await assign(task, best);
+    }
+  }
+  private readonly where = (id: string) => {
+    const p = this.positions.get(id);
+    return p ? { x: p.x, z: p.z, battery: p.b ?? 100 } : undefined;
+  };
+
+  private async completeTask(tx: Tx, taskId: string, forkliftId: string) {
+    const [task] = await tx.select().from(tasks).where(eq(tasks.id, taskId));
+    if (!task) throw notFound('Task', taskId);
+    if (task.status !== 'assigned' || task.forkliftId !== forkliftId) throw conflict(`${forkliftId} is not carrying out that task`);
+    const done = await this.saveTask(tx, taskId, { status: 'done' });
+    const f = await this.forklift(tx, forkliftId);
+    await this.saveForklift(tx, forkliftId, { taskId: null, movesToday: f.movesToday + 1, status: f.recallNext ? 'recalled' : 'idle', recallNext: false });
+    await emit(tx, 'task.completed.v1', { task: done });
+    await this.schedule(tx, task.siteId);
+  }
+
+  async dispatch(tx: Tx, id: string, dockId: string, expectedVersion: number) {
+    const f = await this.forklift(tx, id);
+    assertVersion(f, expectedVersion);
+    const { siteId, index } = parseDockId(dockId);
+    if (siteId !== f.siteId || index >= siteLayout(siteId).docks) throw conflict(`${id} works at ${f.siteId}`);
+    if (f.status === 'fault') throw conflict(`${id} is out of service`);
+    const saved = await this.saveForklift(tx, id, { dockId, recallNext: false, status: f.status === 'working' ? 'working' : 'idle' });
+    await this.schedule(tx, f.siteId);
+    return ForkliftDto.parse(saved);
+  }
+  async recall(tx: Tx, id: string, expectedVersion: number) {
+    const f = await this.forklift(tx, id);
+    assertVersion(f, expectedVersion);
+    if (f.status === 'recalled' || f.recallNext) throw conflict(`${id} has already been recalled`);
+    if (f.status === 'fault' || f.status === 'charging') throw conflict(`${id} is ${f.status === 'fault' ? 'out of service' : 'already charging'}`);
+    const busy = f.status === 'working';
+    return ForkliftDto.parse(await this.saveForklift(tx, id, { dockId: null, recallNext: busy, status: busy ? 'working' : 'recalled' }));
+  }
+  async breakDown(tx: Tx, siteId: string, seconds: number) {
+    const all = await tx.select().from(forklifts).where(and(eq(forklifts.siteId, siteId), inArray(forklifts.status, ['working', 'idle']))).orderBy(asc(forklifts.id));
+    const f = all.find((x) => x.status === 'working') ?? all[0];
+    if (!f) throw conflict('No forklift is in service here right now');
+    if (f.taskId) await this.saveTask(tx, f.taskId, { status: 'pending', forkliftId: null });
+    const saved = await this.saveForklift(tx, f.id, { status: 'fault', taskId: null, dockId: null, recallNext: false });
+    await command(tx, { type: 'forklift.fault', forkliftId: f.id, seconds });
+    await emit(tx, 'forklift.fault.v1', { siteId, forkliftId: f.id, fault: true });
+    await this.schedule(tx, siteId);
+    return ForkliftDto.parse(saved);
+  }
+  async delayTruck(tx: Tx, siteId: string, seconds: number) {
+    const [truck] = await tx.select().from(trucks).where(and(eq(trucks.siteId, siteId), eq(trucks.status, 'en_route')));
+    if (!truck) throw conflict('No truck is on its way here right now');
+    await command(tx, { type: 'truck.delay', truckId: truck.id, seconds });
+    return TruckDto.parse(truck);
+  }
+
+  // ---------------------------------------------------------- reads
+  async trucks() { return (await this.database.db.select().from(trucks).orderBy(asc(trucks.id))).map((t) => TruckDto.parse(t)); }
+  async forklifts() { return (await this.database.db.select().from(forklifts).orderBy(asc(forklifts.id))).map((f) => ForkliftDto.parse(f)); }
+  async openTasks() { return (await this.database.db.select().from(tasks).where(inArray(tasks.status, ['pending', 'assigned'])).orderBy(asc(tasks.seq))).map((t) => TaskDto.parse(t)); }
+  async findForklift(id: string) { return ForkliftDto.parse(await this.forklift(this.database.db, id)); }
+  async suggest(dockId: string) { return suggestForklifts(await this.forklifts(), dockId, this.where); }
+}
+
+@ApiTags('fleet')
+@Controller('api/v1')
+class FleetController {
+  constructor(@Inject(FleetService) private readonly service: FleetService, @Inject(Commands) private readonly commands: Commands) {}
+
+  @Get('trucks') @Route('Trucks at or heading to your sites', 'viewer', { returns: z.array(TruckDto) })
+  async trucks(@CurrentUser() user: UserDto) { return (await this.service.trucks()).filter((t) => canSee(user, t.siteId)); }
+  @Get('forklifts') @Route('Forklifts', 'viewer', { returns: z.array(ForkliftDto) })
+  async forklifts(@CurrentUser() user: UserDto) { return (await this.service.forklifts()).filter((f) => canSee(user, f.siteId)); }
+  @Get('tasks') @Route('Open pallet moves', 'viewer', { returns: z.array(TaskDto) })
+  async tasks(@CurrentUser() user: UserDto) { return (await this.service.openTasks()).filter((t) => canSee(user, t.siteId)); }
+
+  @Get('docks/:id/forklift-suggestions') @Route('Forklifts for a dock, best first, with reasons', 'viewer', { returns: z.array(Suggestion) })
+  async suggest(@CurrentUser() user: UserDto, @Param('id') id: string) {
+    if (!SITE_LAYOUTS.some((s) => id.startsWith(`${s.id}-D`))) throw notFound('Dock', id);
+    assertSite(user, parseDockId(id).siteId);
+    return this.service.suggest(id);
+  }
+
+  @Post('forklifts/:id/dispatch') @HttpCode(200) @Route('Send a forklift to work at a dock', 'operator', { body: DispatchForkliftBody, returns: ForkliftDto, command: true })
+  async dispatch(@CurrentUser() user: UserDto, @Param('id') id: string, @ZodBody(DispatchForkliftBody) body: z.infer<typeof DispatchForkliftBody>, @IdempotencyKey() key: string | null) {
+    const f = await this.service.findForklift(id);
+    return this.commands.run({ user, key, action: 'forklift.dispatch', target: id, siteId: f.siteId, detail: body }, (tx) => this.service.dispatch(tx, id, body.dockId, body.expectedVersion));
+  }
+  @Post('forklifts/:id/recall') @HttpCode(200) @Route('Send a forklift back to its park', 'operator', { body: VersionBody, returns: ForkliftDto, command: true })
+  async recall(@CurrentUser() user: UserDto, @Param('id') id: string, @ZodBody(VersionBody) body: z.infer<typeof VersionBody>, @IdempotencyKey() key: string | null) {
+    const f = await this.service.findForklift(id);
+    return this.commands.run({ user, key, action: 'forklift.recall', target: id, siteId: f.siteId, detail: body }, (tx) => this.service.recall(tx, id, body.expectedVersion));
+  }
+}
+
+@Module({ imports: [InventoryModule, ShipmentsModule], controllers: [FleetController], providers: [FleetService], exports: [FleetService] })
+export class FleetModule {}
+
+export async function seedFleet(tx: Tx, rand: () => number) {
+  const carriers = ['Warehoused', 'Fjordline', 'Amberway', 'Greenhaul', 'Kestrel'];
+  const names = ['Mara Quill', 'Oskar Bend', 'Lena Forde', 'Idris Cole', 'Tomas Rey', 'Nadia Pike', 'Hugo Lamb', 'Priya Nair', 'Sven Holt', 'Ada Marsh', 'Luca Finn', 'Rosa Vale'];
+  const plate = () => `${String.fromCharCode(65 + rand() * 26, 65 + rand() * 26)}${10 + Math.floor(rand() * 89)} ${String.fromCharCode(65 + rand() * 26, 65 + rand() * 26, 65 + rand() * 26)}`;
+  await tx.insert(trucks).values(Array.from({ length: 25 }, (_, i) => ({ id: `TRK-${2101 + i * 7}`, carrier: carriers[i % 5]!, driver: names[i % names.length]!, plate: plate() })));
+  await tx.insert(forklifts).values(SITE_LAYOUTS.flatMap((s, si) => Array.from({ length: 4 }, (_, i) => ({
+    id: `FL-${10 + si * 4 + i}`, siteId: s.id, model: i % 2 ? 'Volt E25' : 'Atlas 30E', operator: names[(si * 4 + i + 5) % names.length]!, slot: i,
+  }))));
+}
+export { suggestForklifts } from './suggest.js';
