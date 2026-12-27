@@ -111,7 +111,7 @@ describe('device keys', () => {
     const made = await h.request('POST', '/api/v1/admin/device-keys', { cookie, body: { name: 'Gate 3', siteIds: ['WH-03'] } });
     const headers = { authorization: `Bearer ${made.body.key}` };
     const list = await h.request('GET', '/api/v1/admin/device-keys', { cookie });
-    expect(JSON.stringify(list.body)).not.toContain(made.body.key.split('_')[2]);
+    expect(JSON.stringify(list.body)).not.toContain(made.body.key.slice(made.body.key.indexOf(made.body.id) + made.body.id.length + 1));
     const event = { id: randomUUID(), at: new Date().toISOString(), type: 'gate.arrived', truckId: 'TRK-2101', siteId: 'WH-01' };
     const res = await h.request('POST', '/device/v1/events', { headers, body: { events: [event] } });
     expect(res.body.results[0]).toMatchObject({ status: 'rejected', reason: 'This device key does not cover that site' });
