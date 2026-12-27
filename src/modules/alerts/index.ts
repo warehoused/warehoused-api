@@ -3,7 +3,7 @@ import { Controller, Get, HttpCode, Inject, Injectable, Module, Param, Post } fr
 import { ApiTags } from '@nestjs/swagger';
 import { and, desc, eq, isNull, sql } from 'drizzle-orm';
 import { z } from 'zod';
-import { AlertDto, type UserDto } from '@warehoused/contracts';
+import { AlertDto, AREA_INFO, type UserDto } from '@warehoused/contracts';
 import { Clock } from '../../platform/clock.js';
 import { Commands } from '../../platform/commands.js';
 import { DB, type Database, type Tx } from '../../platform/db.js';
@@ -12,6 +12,7 @@ import { changed, EventBus } from '../../platform/events.js';
 import { canSee, CurrentUser, IdempotencyKey, Route } from '../../platform/http.js';
 import { ShipmentsModule, ShipmentsService } from '../shipments/index.js';
 import { InventoryModule, InventoryService } from '../inventory/index.js';
+import { StorageModule, StorageService } from '../storage/index.js';
 import { YardModule, YardService } from '../yard/index.js';
 import { alerts } from './schema.js';
 
@@ -19,10 +20,11 @@ type NewAlert = Pick<AlertDto, 'siteId' | 'kind' | 'severity' | 'title' | 'detai
 
 @Injectable()
 export class AlertsService {
+  private readonly full = new Set<string>();
   constructor(
     @Inject(DB) private readonly database: Database, @Inject(Clock) private readonly clock: Clock,
     @Inject(ShipmentsService) private readonly shipments: ShipmentsService, @Inject(YardService) private readonly yard: YardService, @Inject(InventoryService) private readonly inventory: InventoryService,
-    @Inject(EventBus) bus: EventBus,
+    @Inject(StorageService) private readonly storage: StorageService, @Inject(EventBus) bus: EventBus,
   ) {
     bus.on('stock.level.v1', 'alerts.stock', ({ line }, tx) => this.toggle(tx, `stock:${line.siteId}:${line.skuId}`, line.status !== 'in_stock', {
       siteId: line.siteId, kind: 'low_stock', severity: line.status === 'out' ? 'critical' : 'warning', title: `${line.sku} is running low`,
@@ -45,6 +47,9 @@ export class AlertsService {
         detail: `${waiting.length} trucks in the yard, no bay free`, entity: { type: 'truck', id: first?.truckId ?? visit.truckId },
       });
     });
+    bus.on('receipt.issues.v1', 'alerts.receipt', (p, tx) => this.toggle(tx, `receipt:${p.receiptId}`, p.open > 0, {
+      siteId: p.siteId, kind: 'receipt_issue', severity: 'warning', title: `Delivery ${p.receiptId} does not match`, detail: p.detail, entity: { type: 'receipt', id: p.receiptId },
+    }));
     bus.on('shipment.delivered.v1', 'alerts.delivered', ({ shipmentId }, tx) => this.toggle(tx, `late:${shipmentId}`, false));
   }
 
@@ -63,9 +68,15 @@ export class AlertsService {
     }
   }
 
-  /** Time-based checks, run every couple of seconds while the yard clock moves. */
+  /** Checks that depend on time or on many small changes, run every couple of seconds while the yard clock moves. */
   async tick(tx: Tx) {
     const now = this.clock.now();
+    for (const { siteId, area, free, total } of await this.storage.space(tx)) {
+      const full = free < Math.max(2, total * 0.04), name = AREA_INFO[area].name;
+      if (full === this.full.has(`${siteId}:${area}`)) continue;
+      if (full) this.full.add(`${siteId}:${area}`); else this.full.delete(`${siteId}:${area}`);
+      await this.toggle(tx, `area:${siteId}:${area}`, full, { siteId, kind: 'area_full', severity: 'warning', title: `The ${name.toLowerCase()} area is almost full`, detail: `Fewer than ${Math.max(2, Math.ceil(total * 0.04))} of ${total} positions are free`, entity: { type: 'site', id: siteId } });
+    }
     for (const s of await this.shipments.open(tx)) {
       if (s.dueAt > now || s.held) continue;
       const siteId = s.status === 'in_transit' ? s.destSiteId ?? s.originSiteId : s.originSiteId ?? s.destSiteId;
@@ -109,5 +120,5 @@ class AlertsController {
   }
 }
 
-@Module({ imports: [ShipmentsModule, YardModule, InventoryModule], controllers: [AlertsController], providers: [AlertsService], exports: [AlertsService] })
+@Module({ imports: [ShipmentsModule, YardModule, InventoryModule, StorageModule], controllers: [AlertsController], providers: [AlertsService], exports: [AlertsService] })
 export class AlertsModule {}

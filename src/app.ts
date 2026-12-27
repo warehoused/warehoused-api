@@ -17,8 +17,10 @@ import { IdentityModule } from './modules/identity/index.js';
 import { InsightsModule } from './modules/insights/index.js';
 import { InventoryModule } from './modules/inventory/index.js';
 import { RealtimeModule, RealtimeService } from './modules/realtime/index.js';
+import { ReceivingModule } from './modules/receiving/index.js';
 import { ShipmentsModule } from './modules/shipments/index.js';
 import { SitesModule } from './modules/sites/index.js';
+import { StorageModule } from './modules/storage/index.js';
 import { YardModule } from './modules/yard/index.js';
 import { Database } from './platform/db.js';
 import { correlation } from './platform/events.js';
@@ -30,7 +32,7 @@ class AppModule {
   static forRoot(config: Config, database: Database) {
     return {
       module: AppModule,
-      imports: [PlatformModule.forRoot(config, database), IdentityModule, SitesModule, InventoryModule, ShipmentsModule, YardModule, FleetModule, DeviceModule, AlertsModule, InsightsModule, RealtimeModule],
+      imports: [PlatformModule.forRoot(config, database), IdentityModule, SitesModule, StorageModule, InventoryModule, ReceivingModule, ShipmentsModule, YardModule, FleetModule, DeviceModule, AlertsModule, InsightsModule, RealtimeModule],
       controllers: [HealthController, ...(config.demo ? [DemoController] : [])],
       providers: [DemoService],
     };

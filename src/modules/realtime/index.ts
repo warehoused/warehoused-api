@@ -14,11 +14,13 @@ import { FleetModule, FleetService } from '../fleet/index.js';
 import { ACCESS_COOKIE, IdentityService } from '../identity/index.js';
 import { InsightsModule, InsightsService } from '../insights/index.js';
 import { InventoryModule, InventoryService } from '../inventory/index.js';
+import { ReceivingModule, ReceivingService } from '../receiving/index.js';
 import { ShipmentsModule, ShipmentsService } from '../shipments/index.js';
 import { SitesModule, SitesService } from '../sites/index.js';
+import { StorageModule, StorageService } from '../storage/index.js';
 import { YardModule, YardService } from '../yard/index.js';
 
-interface Client { socket: WebSocket; user: UserDto; sessionId: string; seq: number; alive: boolean; ready: boolean; seen: Set<string> }
+interface Client { socket: WebSocket; user: UserDto; sessionId: string; seq: number; alive: boolean; ready: boolean; seen: Set<string>; /** Building whose positions they are looking at. */ view: string | null }
 const RECHECK_MS = 15_000;
 const MAX_BUFFERED = 4 * 1024 * 1024;
 
@@ -42,9 +44,10 @@ export class RealtimeService implements OnApplicationShutdown {
     @Inject(Clock) private readonly clock: Clock, @Inject(Positions) private readonly positions: Positions, @Inject(DeviceService) private readonly device: DeviceService,
     @Inject(SitesService) private readonly sites: SitesService, @Inject(FleetService) private readonly fleet: FleetService, @Inject(YardService) private readonly yard: YardService,
     @Inject(ShipmentsService) private readonly shipments: ShipmentsService, @Inject(InventoryService) private readonly inventory: InventoryService,
-    @Inject(AlertsService) private readonly alerts: AlertsService, @Inject(InsightsService) private readonly insights: InsightsService, @Inject(EventBus) bus: EventBus,
+    @Inject(AlertsService) private readonly alerts: AlertsService, @Inject(InsightsService) private readonly insights: InsightsService,
+    @Inject(StorageService) private readonly storage: StorageService, @Inject(ReceivingService) private readonly receiving: ReceivingService, @Inject(EventBus) bus: EventBus,
   ) {
-    bus.on('entity.changed.v1', 'realtime.broadcast', async ({ entity, data }) => this.upsert(entity, data));
+    bus.on('entity.changed.v1', 'realtime.broadcast', async ({ entity, data }) => this.upsert(entity, data), { memory: true });
     this.insights.signals.on('kpi', (kpi) => this.upsert('kpi', kpi));
     this.device.signals.on('telemetry', ({ clock, positions, routes }) => {
       for (const c of this.clients) {
@@ -87,7 +90,7 @@ export class RealtimeService implements OnApplicationShutdown {
     const auth = token ? await this.identity.authenticate(token) : null;
     if (!auth || !token) return refuse('401 Unauthorized');
     this.users.handleUpgrade(req, socket, head, (ws) => {
-      const client: Client = { socket: ws, user: auth.user, sessionId: auth.sessionId, seq: 0, alive: true, ready: false, seen: new Set() };
+      const client: Client = { socket: ws, user: auth.user, sessionId: auth.sessionId, seq: 0, alive: true, ready: false, seen: new Set(), view: null };
       this.clients.add(client);
       ws.on('close', () => this.clients.delete(client));
       ws.on('error', () => ws.terminate());
@@ -95,7 +98,9 @@ export class RealtimeService implements OnApplicationShutdown {
       ws.on('message', (raw) => {
         let body: unknown;
         try { body = JSON.parse(String(raw)); } catch { return ws.close(1007, 'Invalid message'); }
-        if (!ClientMessage.safeParse(body).success) return ws.close(1008, 'Unknown message');
+        const message = ClientMessage.safeParse(body);
+        if (!message.success) return ws.close(1008, 'Unknown message');
+        if (message.data.t === 'view') { client.view = message.data.siteId; return; }
         void this.sync(client).catch((err) => { this.log.error(err); ws.close(1011, 'Snapshot failed'); });
       });
     });
@@ -127,13 +132,13 @@ export class RealtimeService implements OnApplicationShutdown {
   async snapshot(user: UserDto): Promise<Snapshot> {
     const shipment = (await this.shipments.open()).filter((s) => this.shipments.visible(user, s));
     const see = <T extends { siteId: string | null }>(rows: T[]) => rows.filter((r) => canSee(user, r.siteId));
-    const [sites, dock, visit, truck, forklift, task, pallet, stock, alert, kpi] = await Promise.all([
+    const [sites, dock, visit, truck, forklift, task, pallet, stock, alert, kpi, receipt, aisle] = await Promise.all([
       this.sites.list(), this.yard.docks(), this.yard.openVisits(), this.fleet.trucks(), this.fleet.forklifts(), this.fleet.openTasks(),
-      this.inventory.visible(shipment.map((s) => s.id)), this.inventory.stock(), this.alerts.active(), this.insights.kpis(),
+      this.inventory.visible(shipment.map((s) => s.id)), this.inventory.stock(), this.alerts.active(), this.insights.kpis(), this.receiving.open(), this.storage.aisles(),
     ]);
     const entities = {
       dock: see(dock), visit: see(visit), truck: see(truck), forklift: see(forklift), task: see(task), shipment,
-      pallet: pallet.filter((p) => canSee(user, p.siteId) || shipment.some((s) => s.id === p.shipmentId)), stock: see(stock), alert: see(alert), kpi: see(kpi),
+      pallet: pallet.filter((p) => canSee(user, p.siteId) || shipment.some((s) => s.id === p.shipmentId)), stock: see(stock), alert: see(alert), kpi: see(kpi), receipt: see(receipt), aisle: see(aisle),
     };
     const vehicles = new Set([...entities.truck, ...entities.forklift].map((v) => v.id));
     return {
@@ -145,6 +150,7 @@ export class RealtimeService implements OnApplicationShutdown {
   private upsert<K extends EntityType>(entity: K, data: EntityMap[K]) {
     const sites = sitesOf(entity, data);
     for (const c of this.clients) {
+      if (entity === 'place' && c.view !== sites[0]) continue;
       const allowed = !c.user.sites || sites.some((s) => c.user.sites!.includes(s));
       const vehicle = entity === 'truck' || entity === 'forklift';
       const id = (data as { id?: string }).id ?? '';
@@ -169,7 +175,7 @@ export class RealtimeService implements OnApplicationShutdown {
 }
 
 @Module({
-  imports: [AlertsModule, DeviceModule, FleetModule, InsightsModule, InventoryModule, ShipmentsModule, SitesModule, YardModule],
+  imports: [AlertsModule, DeviceModule, FleetModule, InsightsModule, InventoryModule, ReceivingModule, ShipmentsModule, SitesModule, StorageModule, YardModule],
   providers: [RealtimeService], exports: [RealtimeService],
 })
 export class RealtimeModule {}

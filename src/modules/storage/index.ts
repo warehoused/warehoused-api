@@ -1,0 +1,176 @@
+import { Controller, Get, HttpCode, Inject, Injectable, Module, Param, Post, Put } from '@nestjs/common';
+import { ApiTags } from '@nestjs/swagger';
+import { and, asc, count, eq, ilike, inArray, ne, or, sql } from 'drizzle-orm';
+import { z } from 'zod';
+import {
+  AisleBody, AisleDto, AislePreview, AREA_INFO, defaultAisles, LANE_SLOTS, parsePlace, PlaceDto, placeName, placePoint, rackCapacity, rackGrid, SITE_IDS, siteLayout, sitePlaces,
+  type Suggestion, type UserDto,
+} from '@warehoused/contracts';
+import { Clock } from '../../platform/clock.js';
+import { Commands } from '../../platform/commands.js';
+import { DB, type Database, type Tx } from '../../platform/db.js';
+import { assertVersion, conflict, notFound } from '../../platform/errors.js';
+import { changed, emit } from '../../platform/events.js';
+import { assertSite, canSee, CurrentUser, IdempotencyKey, Route, ZodBody } from '../../platform/http.js';
+import { rankPlaces, type Goods } from './choose.js';
+import { aisles, places } from './schema.js';
+
+type Config = Omit<z.infer<typeof AisleBody>, 'expectedVersion'>;
+
+/** Rack positions, lanes, quarantine spots and yard slots, and which pallet stands where. */
+@Injectable()
+export class StorageService {
+  constructor(@Inject(DB) private readonly database: Database, @Inject(Clock) private readonly clock: Clock) {}
+
+  // ---------------------------------------------------------- occupancy
+  private async save(tx: Tx, where: ReturnType<typeof and>, patch: Partial<typeof places.$inferInsert>) {
+    const rows = await tx.update(places).set({ ...patch, version: sql`${places.version} + 1` }).where(where).returning();
+    for (const row of rows) await changed(tx, 'place', row);
+    return rows;
+  }
+  /** Keeps a place for a pallet that is on its way. */
+  async reserve(tx: Tx, placeId: string, pallet: { id: string; skuId: string }) {
+    const [row] = await this.save(tx, and(eq(places.id, placeId), eq(places.status, 'free')), { status: 'reserved', palletId: pallet.id, skuId: pallet.skuId });
+    if (row) return placeId;
+    const [now] = await tx.select().from(places).where(eq(places.id, placeId));
+    if (!now) throw notFound('Place', placeId);
+    throw conflict(`${placeName(placeId)} is taken by ${now.palletId}`);
+  }
+  /** Puts a pallet down where it was expected, and frees the place it came from. */
+  async arrive(tx: Tx, placeId: string, palletId: string) {
+    await this.leave(tx, palletId);
+    const [row] = await this.save(tx, and(eq(places.id, placeId), eq(places.status, 'reserved'), eq(places.palletId, palletId)), { status: 'occupied', since: this.clock.now() });
+    if (!row) throw conflict(`${placeName(placeId)} was not kept for ${palletId}`);
+  }
+  async leave(tx: Tx, palletId: string) {
+    await this.save(tx, and(eq(places.palletId, palletId), eq(places.status, 'occupied')), { status: 'free', palletId: null, skuId: null, since: null });
+  }
+  async release(tx: Tx, palletId: string, kind?: PlaceDto['kind']) {
+    await this.save(tx, and(eq(places.palletId, palletId), eq(places.status, 'reserved'), kind ? eq(places.kind, kind) : undefined), { status: 'free', palletId: null, skuId: null, since: null });
+  }
+  async reserved(tx: Tx, palletId: string, kind: PlaceDto['kind']) {
+    const [row] = await tx.select({ id: places.id }).from(places).where(and(eq(places.palletId, palletId), eq(places.status, 'reserved'), eq(places.kind, kind)));
+    return row?.id ?? null;
+  }
+
+  // ---------------------------------------------------------- choosing
+  private async free(tx: Tx, siteId: string, kind: PlaceDto['kind']) {
+    return (await tx.select({ id: places.id }).from(places).where(and(eq(places.siteId, siteId), eq(places.kind, kind), eq(places.status, 'free'))).orderBy(asc(places.id))).map((p) => p.id);
+  }
+  async aisles(tx: Tx = this.database.db, siteId?: string) {
+    return (await tx.select().from(aisles).where(siteId ? eq(aisles.siteId, siteId) : undefined).orderBy(asc(aisles.id))).map((a) => AisleDto.parse(a));
+  }
+  /** Rack positions for a pallet, best first. */
+  async suggest(tx: Tx, siteId: string, goods: Goods, from: string | null, busy?: ReadonlyMap<string, number>): Promise<Suggestion[]> {
+    const same = await tx.select({ aisle: places.aisle, n: count() }).from(places).where(and(eq(places.siteId, siteId), eq(places.kind, 'rack'), eq(places.skuId, goods.skuId))).groupBy(places.aisle);
+    const x = from ? placePoint(siteLayout(siteId), parsePlace(from)).x : 0;
+    return rankPlaces(await this.free(tx, siteId, 'rack'), await this.aisles(tx, siteId), goods, x, new Map(same.map((s) => [s.aisle ?? '', s.n])), busy);
+  }
+  /**
+   * A free lane spot. Outbound goods may use half the spots at most, so a truck
+   * that has to unload can always do so and the building never locks up.
+   */
+  async lane(tx: Tx, siteId: string, use: 'in' | 'out', dock: number | null): Promise<string | null> {
+    const site = siteLayout(siteId), free = await this.free(tx, siteId, 'lane');
+    if (use === 'out' && free.length <= (site.docks * LANE_SLOTS) / 2) return null;
+    const perDock = new Map<number, number>();
+    const spots = free.map((id) => { const p = parsePlace(id); if (p.kind !== 'lane') throw new Error(id); perDock.set(p.dock, (perDock.get(p.dock) ?? 0) + 1); return { id, ...p }; });
+    // Next to its truck if possible, otherwise in the emptiest lane.
+    const target = dock !== null && perDock.has(dock) ? dock : [...perDock].sort((a, b) => b[1] - a[1] || a[0] - b[0])[0]?.[0];
+    const mine = spots.filter((s) => s.dock === target);
+    // Unloading fills from the racks forward, staging from the doors back.
+    return (use === 'in' ? mine[0] : mine.at(-1))?.id ?? null;
+  }
+  async hold(tx: Tx, siteId: string) { return (await this.free(tx, siteId, 'hold'))[0] ?? null; }
+  async held(tx: Tx, siteId: string) {
+    return (await tx.select({ palletId: places.palletId }).from(places).where(and(eq(places.siteId, siteId), eq(places.kind, 'hold'), eq(places.status, 'occupied'))).orderBy(asc(places.since))).map((p) => p.palletId!);
+  }
+  /** Free and total rack positions per site and area, counting open aisles only. */
+  async space(tx: Tx = this.database.db, siteId?: string) {
+    const rows = await tx.select({
+      siteId: places.siteId, area: aisles.area, total: sql<number>`count(*)::int`, free: sql<number>`(count(*) filter (where ${places.status} = 'free'))::int`,
+    }).from(places).innerJoin(aisles, and(eq(aisles.siteId, places.siteId), eq(aisles.letter, places.aisle)))
+      .where(and(eq(places.kind, 'rack'), eq(aisles.status, 'open'), sql`${places.level} <= ${aisles.levels}`, siteId ? eq(places.siteId, siteId) : undefined)).groupBy(places.siteId, aisles.area);
+    return rows;
+  }
+  async closedAisles(tx: Tx, siteId: string) { return (await this.aisles(tx, siteId)).filter((a) => a.status === 'closed').map((a) => a.id); }
+
+  // ---------------------------------------------------------- configuration
+  async aisle(id: string, tx: Tx = this.database.db) {
+    const [row] = await tx.select().from(aisles).where(eq(aisles.id, id));
+    if (!row) throw notFound('Aisle', id);
+    return AisleDto.parse(row);
+  }
+  async preview(tx: Tx, id: string, next: Config): Promise<z.infer<typeof AislePreview>> {
+    const now = await this.aisle(id, tx), grid = rackGrid(siteLayout(now.siteId));
+    const used = await tx.select().from(places).where(and(eq(places.siteId, now.siteId), eq(places.aisle, now.letter), ne(places.status, 'free')));
+    const problems: string[] = [], effects: string[] = [], bays = grid.baysPerSide * 2;
+    if (next.levels > grid.levels) problems.push(`This building is high enough for ${grid.levels} levels`);
+    const above = used.filter((p) => p.level! > next.levels);
+    if (above.length) problems.push(`${above.length} ${above.length === 1 ? 'pallet stands' : 'pallets stand'} above level ${next.levels}. Move them first`);
+    if (next.area !== now.area && used.length) problems.push(`${used.length} ${used.length === 1 ? 'pallet needs' : 'pallets need'} the ${AREA_INFO[now.area].name.toLowerCase()} area. Empty the aisle first`);
+    const coming = used.filter((p) => p.status === 'reserved').length;
+    if (next.status === 'closed' && now.status === 'open' && coming) problems.push(`${coming} ${coming === 1 ? 'pallet is' : 'pallets are'} on the way to this aisle`);
+    if (next.levels !== now.levels) effects.push(`${Math.abs(next.levels - now.levels) * bays} positions ${next.levels > now.levels ? 'added' : 'removed'}`);
+    if (next.area !== now.area) effects.push(`Set to ${AREA_INFO[next.area].celsius} °C for ${AREA_INFO[next.area].name.toLowerCase()} goods`);
+    if (next.speed !== now.speed) effects.push(`Preferred for ${next.speed}-moving products from now on`);
+    if (next.status !== now.status) effects.push(next.status === 'closed' ? 'Nothing is put away or picked here until it reopens' : 'Open for putaway and picking again');
+    return { allowed: !problems.length, problems, effects, positions: next.levels * bays, occupied: used.length };
+  }
+  async configure(tx: Tx, id: string, { expectedVersion, ...next }: z.infer<typeof AisleBody>) {
+    assertVersion(await this.aisle(id, tx), expectedVersion);
+    const check = await this.preview(tx, id, next);
+    if (!check.allowed) throw conflict(check.problems.join('. '));
+    const [row] = await tx.update(aisles).set({ ...next, version: sql`${aisles.version} + 1` }).where(eq(aisles.id, id)).returning();
+    const dto = await changed(tx, 'aisle', row);
+    await emit(tx, 'storage.capacity.v1', { siteId: dto.siteId, capacity: await this.capacity(tx, dto.siteId) });
+    return dto;
+  }
+  async capacity(tx: Tx, siteId: string) { return rackCapacity(await this.aisles(tx, siteId)); }
+
+  // ---------------------------------------------------------- reads
+  async interior(siteId: string) {
+    if (!SITE_IDS.includes(siteId)) throw notFound('Site', siteId);
+    const db = this.database.db;
+    const [list, rows] = await Promise.all([this.aisles(db, siteId), db.select().from(places).where(eq(places.siteId, siteId)).orderBy(asc(places.id))]);
+    return { siteId, aisles: list, places: rows.map((p) => PlaceDto.parse(p)) };
+  }
+  async search(q: string) {
+    // People type "A05" or "A05-3" as often as the full id.
+    return (await this.database.db.select().from(places).where(and(inArray(places.kind, ['rack', 'lane']), or(ilike(places.id, `${q}%`), ilike(places.id, `WH-__-${q}%`)))).orderBy(asc(places.id)).limit(10)).map((p) => PlaceDto.parse(p));
+  }
+}
+
+@ApiTags('storage')
+@Controller('api/v1')
+class StorageController {
+  constructor(@Inject(StorageService) private readonly service: StorageService, @Inject(Commands) private readonly commands: Commands, @Inject(DB) private readonly database: Database) {}
+
+  @Get('aisles') @Route('Aisles with their area, levels and rules', 'viewer', { returns: z.array(AisleDto) })
+  async list(@CurrentUser() user: UserDto) { return (await this.service.aisles()).filter((a) => canSee(user, a.siteId)); }
+
+  @Post('aisles/:id/preview') @HttpCode(200) @Route('What a change to an aisle would do', 'manager', { body: AisleBody, returns: AislePreview })
+  async preview(@CurrentUser() user: UserDto, @Param('id') id: string, @ZodBody(AisleBody) body: z.infer<typeof AisleBody>) {
+    assertSite(user, (await this.service.aisle(id)).siteId);
+    return this.service.preview(this.database.db, id, body);
+  }
+  @Put('aisles/:id') @Route('Change an aisle', 'manager', { body: AisleBody, returns: AisleDto, command: true })
+  async configure(@CurrentUser() user: UserDto, @Param('id') id: string, @ZodBody(AisleBody) body: z.infer<typeof AisleBody>, @IdempotencyKey() key: string | null) {
+    const { siteId } = await this.service.aisle(id);
+    return this.commands.run({ user, key, action: 'aisle.configure', target: id, siteId, detail: body }, (tx) => this.service.configure(tx, id, body));
+  }
+}
+
+@Module({ controllers: [StorageController], providers: [StorageService], exports: [StorageService] })
+export class StorageModule {}
+
+/** Creates every position. `stock` says which pallet starts where. */
+export async function seedStorage(tx: Tx, stock: Map<string, { palletId: string; skuId: string; since: string }>) {
+  await tx.insert(aisles).values(SITE_IDS.flatMap((id) => defaultAisles(id)));
+  const rows = SITE_IDS.flatMap((siteId) => sitePlaces(siteId).map((id): typeof places.$inferInsert => {
+    const p = parsePlace(id), s = stock.get(id);
+    return { id, siteId, kind: p.kind, aisle: p.kind === 'rack' ? p.aisle : null, level: p.kind === 'rack' ? p.level : null, ...(s && { status: 'occupied', ...s }) };
+  }));
+  for (let i = 0; i < rows.length; i += 500) await tx.insert(places).values(rows.slice(i, i + 500));
+}
+export { rankPlaces, type Goods } from './choose.js';

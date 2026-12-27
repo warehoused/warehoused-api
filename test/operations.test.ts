@@ -31,19 +31,16 @@ describe('a truck visit', () => {
   });
   it('unloads an inbound shipment into stock', async () => {
     const before = await onHand('WH-03');
-    const order = await h.device({ type: 'order.received', truckId: 'TRK-2108', carrier: 'T', customer: 'C', originSiteId: null, destSiteId: 'WH-03', origin: 'Leeds', destination: 'WH-03', pallets: 4, dueAt: new Date(Date.now() + 36e5).toISOString() });
-    const { shipmentId } = order.commands[0]!.body as { shipmentId: string };
-    const at = await h.device({ type: 'shipment.picked', shipmentId }, { type: 'shipment.collected', shipmentId }, { type: 'truck.inbound', truckId: 'TRK-2108', siteId: 'WH-03' }, { type: 'gate.arrived', truckId: 'TRK-2108', siteId: 'WH-03' });
-    const { dockId } = at.commands.map((c) => c.body).find((c) => c.type === 'truck.dock') as { dockId: string };
-    await h.work(await h.device({ type: 'dock.arrived', truckId: 'TRK-2108', dockId }));
+    const { shipmentId, docked } = await h.deliver('TRK-2108', 'WH-03', 4);
+    await h.work(docked);
     expect((await shipment(shipmentId)).status).toBe('delivered');
     expect(await onHand('WH-03')).toBe(before + 4);
   });
   it('moves stock between sites, including products the destination never held', async () => {
     const [from, to] = [await onHand('WH-05'), await onHand('WH-04')];
     const order = await h.device({ type: 'order.received', truckId: 'TRK-2115', carrier: 'T', customer: 'C', originSiteId: 'WH-05', destSiteId: 'WH-04', origin: 'WH-05', destination: 'WH-04', pallets: 8, dueAt: new Date(Date.now() + 36e5).toISOString() });
-    const { shipmentId } = order.commands[0]!.body as { shipmentId: string };
-    await h.device({ type: 'shipment.picked', shipmentId });
+    const { shipmentId } = order.commands.map((c) => c.body).find((c) => c.type === 'order.accepted') as { shipmentId: string };
+    await h.work(order);
     for (const siteId of ['WH-05', 'WH-04']) {
       const at = await h.device({ type: 'truck.inbound', truckId: 'TRK-2115', siteId }, { type: 'gate.arrived', truckId: 'TRK-2115', siteId });
       const { dockId } = at.commands.map((c) => c.body).find((c) => c.type === 'truck.dock') as { dockId: string };
@@ -125,7 +122,7 @@ describe('operators', () => {
     expect(done.at(-1)).toMatchObject({ type: 'truck.depart' });
   });
   it('moves a pallet to a yard slot and refuses a taken one', async () => {
-    const list = (await h.request('GET', '/api/v1/pallets?siteId=WH-03&q=Peas', { cookie: manager })).body as PalletDto[];
+    const list = (await h.request('GET', '/api/v1/pallets?siteId=WH-03&q=Water', { cookie: manager })).body as PalletDto[];
     const stored = list.filter((p) => p.status === 'stored'), used = list.find((p) => p.slot !== null)!;
     expect((await send(`pallets/${stored[0]!.id}/move`, { to: used.slot, expectedVersion: stored[0]!.version })).status).toBe(409);
     const lastId = (await h.bootstrap()).lastCommandId;
@@ -136,7 +133,7 @@ describe('operators', () => {
     expect((await h.request('GET', `/api/v1/pallets/${stored[0]!.id}`, { cookie: manager })).body).toMatchObject({ status: 'staged', slot: 1, location: 'Yard slot S2' });
   });
   it('recalls and dispatches forklifts', async () => {
-    const forklifts = (await h.bootstrap()).forklifts.filter((f) => f.siteId === 'WH-03');
+    const forklifts = (await h.bootstrap()).forklifts.filter((f) => f.siteId === 'WH-03' && f.kind === 'forklift');
     const f = forklifts.find((x) => x.status === 'idle')!;
     const recalled = await send(`forklifts/${f.id}/recall`, { expectedVersion: f.version });
     expect(recalled.body.status).toBe('recalled');

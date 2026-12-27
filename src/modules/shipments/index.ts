@@ -25,7 +25,14 @@ const STAMP = { confirmed: 'confirmedAt', picked: 'pickedAt', loaded: 'loadedAt'
 export class ShipmentsService {
   constructor(@Inject(DB) private readonly database: Database, @Inject(Clock) private readonly clock: Clock, @Inject(EventBus) bus: EventBus, @Inject(DeviceEvents) devices: DeviceEvents) {
     devices.handle('order.received', (e, tx) => this.receive(tx, e));
-    devices.handle('shipment.picked', async (e, tx) => { await this.advance(tx, e.shipmentId, 'picked', e.at); });
+    devices.handle('shipment.picked', async (e, tx) => {
+      if ((await this.get(tx, e.shipmentId)).originSiteId) throw conflict('Our own sites report picking pallet by pallet');
+      await this.advance(tx, e.shipmentId, 'picked', e.at);
+    });
+    bus.on('shipment.staged.v1', 'shipments.staged', async ({ shipmentId }, tx) => {
+      const s = await this.advance(tx, shipmentId, 'picked', this.clock.now());
+      await command(tx, { type: 'truck.collect', truckId: s.truckId, siteId: s.originSiteId! });
+    });
     devices.handle('shipment.collected', async (e, tx) => {
       const s = await this.get(tx, e.shipmentId);
       if (s.originSiteId) throw conflict('This shipment is loaded at one of our own sites');

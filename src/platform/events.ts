@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { Inject, Injectable, Logger } from '@nestjs/common';
-import { asc, eq } from 'drizzle-orm';
+import { asc, eq, inArray } from 'drizzle-orm';
 import { entitySchemas, type DeviceCommandBody, type EntityMap, type EntityType, type ShipmentDto, type StockLineDto, type TaskDto, type VisitDto } from '@warehoused/contracts';
 import { DB, type Database, type Tx } from './db.js';
 import { outbox, processed } from './schema.js';
@@ -19,8 +19,13 @@ export interface DomainEvents {
   'shipment.delivered.v1': { shipmentId: string; truckId: string };
   'visit.changed.v1': { visit: VisitDto; nextSiteId: string | null };
   'visit.docked.v1': { visit: VisitDto };
-  'task.completed.v1': { task: TaskDto };
-  'pallet.move_requested.v1': { task: Pick<TaskDto, 'siteId' | 'palletId' | 'from' | 'to' | 'look'> };
+  /** Every pallet of an outbound shipment waits in a lane. */
+  'shipment.staged.v1': { shipmentId: string };
+  'task.requested.v1': { task: Pick<TaskDto, 'siteId' | 'kind' | 'palletId' | 'from' | 'to' | 'look' | 'units'> & { shipmentId?: string } };
+  /** `actor` is the equipment that did the work. */
+  'task.completed.v1': { task: TaskDto; actor: string; check?: { units: number; damaged: boolean }; missing?: true };
+  'receipt.issues.v1': { siteId: string; receiptId: string; open: number; detail: string };
+  'storage.capacity.v1': { siteId: string; capacity: number };
   'stock.level.v1': { line: StockLineDto };
   'dock.blocked.v1': { siteId: string; dockId: string; name: string; blocked: boolean };
   'forklift.fault.v1': { siteId: string; forkliftId: string; fault: boolean };
@@ -31,7 +36,8 @@ type Handler<K extends EventName> = (payload: DomainEvents[K], tx: Tx) => Promis
 
 /** Swap this for a NATS or Kafka publisher when a module leaves the process. */
 export abstract class EventBus {
-  abstract on<K extends EventName>(type: K, handler: string, fn: Handler<K>): void;
+  /** `memory` handlers only touch this process. They run once, outside any transaction, and must not use the database. */
+  abstract on<K extends EventName>(type: K, handler: string, fn: Handler<K>, options?: { memory: true }): void;
   abstract drain(): Promise<void>;
 }
 
@@ -51,14 +57,14 @@ export const command = (tx: Tx, body: DeviceCommandBody) => emit(tx, 'device.com
 @Injectable()
 export class InProcessBus extends EventBus {
   private readonly log = new Logger('EventBus');
-  private readonly handlers = new Map<string, { name: string; fn: Handler<never> }[]>();
+  private readonly handlers = new Map<string, { name: string; fn: Handler<never>; memory: boolean }[]>();
 
   constructor(@Inject(DB) private readonly database: Database) { super(); }
 
-  on<K extends EventName>(type: K, name: string, fn: Handler<K>) {
+  on<K extends EventName>(type: K, name: string, fn: Handler<K>, options?: { memory: true }) {
     const list = this.handlers.get(type) ?? [];
     if (list.some((h) => h.name === name)) throw new Error(`Handler ${name} is already registered for ${type}`);
-    this.handlers.set(type, [...list, { name, fn: fn as Handler<never> }]);
+    this.handlers.set(type, [...list, { name, fn: fn as Handler<never>, memory: !!options?.memory }]);
   }
 
   /** Delivers pending events in order, including the ones their handlers add. */
@@ -66,18 +72,26 @@ export class InProcessBus extends EventBus {
     for (;;) {
       const batch = await this.database.db.select().from(outbox).where(eq(outbox.done, false)).orderBy(asc(outbox.id)).limit(100);
       if (!batch.length) return;
+      const light: number[] = [];
       for (const event of batch) {
         const errors: string[] = [];
         for (const handler of this.handlers.get(event.type) ?? []) {
           const error = await this.deliver(event.id, handler, event.payload);
           if (error) errors.push(`${handler.name}: ${error}`);
         }
-        await this.database.db.update(outbox).set({ done: true, error: errors.join('; ') || null }).where(eq(outbox.id, event.id));
+        // Events that only memory handlers saw are marked together below.
+        if (errors.length || (this.handlers.get(event.type) ?? []).some((h) => !h.memory)) {
+          await this.database.db.update(outbox).set({ done: true, error: errors.join('; ') || null }).where(eq(outbox.id, event.id));
+        } else light.push(event.id);
       }
+      if (light.length) await this.database.db.update(outbox).set({ done: true }).where(inArray(outbox.id, light));
     }
   }
 
-  private async deliver(eventId: number, handler: { name: string; fn: Handler<never> }, payload: unknown) {
+  private async deliver(eventId: number, handler: { name: string; fn: Handler<never>; memory: boolean }, payload: unknown) {
+    if (handler.memory) {
+      try { await handler.fn(payload as never, this.database.db); return null; } catch (err) { this.log.error(`${handler.name} failed on event ${eventId}: ${err instanceof Error ? err.stack : err}`); return String(err); }
+    }
     for (let attempt = 1; ; attempt++) {
       try {
         await this.database.db.transaction(async (tx) => {

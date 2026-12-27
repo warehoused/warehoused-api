@@ -1,5 +1,5 @@
-import { doublePrecision, index, integer, jsonb, pgSchema, primaryKey, text } from 'drizzle-orm/pg-core';
-import type { PalletDto, PalletLook, Spot } from '@warehoused/contracts';
+import { bigserial, doublePrecision, index, integer, pgSchema, primaryKey, text } from 'drizzle-orm/pg-core';
+import type { Area, MovementDto, PalletDto, PalletLook, Speed } from '@warehoused/contracts';
 import { isoTime } from '../../platform/schema.js';
 
 export const inventorySchema = pgSchema('inventory');
@@ -8,6 +8,8 @@ export const skus = inventorySchema.table('skus', {
   name: text('name').notNull(),
   category: text('category').notNull(),
   look: text('look').$type<PalletLook>().notNull(),
+  area: text('area').$type<Area>().notNull().default('dry'),
+  speed: text('speed').$type<Speed>().notNull().default('medium'),
   unitsPerPallet: integer('units_per_pallet').notNull(),
   unitKg: doublePrecision('unit_kg').notNull(),
 });
@@ -26,17 +28,30 @@ export const pallets = inventorySchema.table('pallets', {
   lot: text('lot').notNull(),
   receivedAt: isoTime('received_at'),
   status: text('status').$type<PalletDto['status']>().notNull(),
+  /** The place it stands in, or stood in until it was picked up. */
+  placeId: text('place_id'),
   slot: integer('slot'),
+  /** Site it is being delivered to, until it is put away there. */
+  boundFor: text('bound_for'),
   location: text('location').notNull(),
   shipmentId: text('shipment_id'),
   version: integer('version').notNull().default(1),
 }, (t) => [index('pallets_stock').on(t.siteId, t.skuId, t.status), index('pallets_shipment').on(t.shipmentId)]);
-/** Every arrival and departure, which is where the daily change comes from. */
-export const movements = inventorySchema.table('movements', {
-  palletId: text('pallet_id').notNull(),
-  siteId: text('site_id').notNull(),
-  delta: integer('delta').notNull(),
+/** Every change to stock, in order. Adding up the deltas always gives what is on hand. */
+export const ledger = inventorySchema.table('ledger', {
+  id: bigserial('id', { mode: 'number' }).primaryKey(),
   at: isoTime('at').notNull(),
-  source: jsonb('source').$type<{ from: Spot; to: Spot }>().notNull(),
-}, (t) => [index('movements_day').on(t.siteId, t.at)]);
+  siteId: text('site_id').notNull(),
+  palletId: text('pallet_id').notNull(),
+  skuId: text('sku_id').notNull(),
+  lot: text('lot').notNull(),
+  kind: text('kind').$type<MovementDto['kind']>().notNull(),
+  from: text('from').notNull(),
+  to: text('to').notNull(),
+  units: integer('units').notNull(),
+  palletDelta: integer('pallet_delta').notNull().default(0),
+  unitDelta: integer('unit_delta').notNull().default(0),
+  reason: text('reason').notNull(),
+  actor: text('actor').notNull(),
+}, (t) => [index('ledger_day').on(t.siteId, t.at), index('ledger_pallet').on(t.palletId)]);
 export const palletNumber = inventorySchema.sequence('pallet_number', { startWith: 100000 });

@@ -5,7 +5,7 @@ import { DEFAULT_SITE } from './constants.js';
 import { createApp } from '../src/app.js';
 import type { Config } from '../src/config.js';
 import { DemoService } from '../src/demo.js';
-import type { DeviceEventInput, DeviceEventReply, Role } from '@warehoused/contracts';
+import type { DeviceEventInput, DeviceEventReply, Role, TaskDto } from '@warehoused/contracts';
 
 export const ORIGIN = 'http://localhost:5180';
 export const testConfig = (): Config => ({
@@ -62,24 +62,35 @@ export async function start() {
     const order = await device({ type: 'order.received', truckId, carrier: 'Test', customer: 'C', originSiteId: siteId, destSiteId: null, origin: siteId, destination: 'York', pallets, dueAt: new Date(Date.now() + 36e5).toISOString() });
     const accepted = order.commands.map((c) => c.body).find((c) => c.type === 'order.accepted')!;
     const shipmentId = accepted.shipmentId;
-    const reply = await device({ type: 'shipment.picked', shipmentId }, { type: 'truck.inbound', truckId, siteId }, { type: 'gate.arrived', truckId, siteId });
+    await work(order);
+    const reply = await device({ type: 'truck.inbound', truckId, siteId }, { type: 'gate.arrived', truckId, siteId });
     const dock = reply.commands.map((c) => c.body).find((c) => c.type === 'truck.dock' && c.truckId === truckId) as { dockId: string } | undefined;
     return { shipmentId, dockId: dock?.dockId ?? null, reply };
   }
   /** Completes every task handed out until none are left. */
-  async function work(reply: DeviceEventReply) {
+  async function work(reply: DeviceEventReply, report?: (task: TaskDto) => { units?: number; damaged?: boolean; missing?: boolean } | undefined) {
     const commands = [...reply.commands];
     const seen = [...commands];
     while (commands.length) {
       const c = commands.shift()!.body;
       if (c.type !== 'forklift.task') continue;
-      const next = await device({ type: 'pallet.scanned', taskId: c.task.id, forkliftId: c.forkliftId });
+      const ids = { taskId: c.task.id, forkliftId: c.forkliftId }, said = report?.(c.task);
+      const next = await device(said?.missing ? { type: 'pallet.missing', ...ids } : c.task.kind === 'check' ? { type: 'pallet.checked', ...ids, units: said?.units ?? c.task.units, damaged: said?.damaged ?? false } : { type: 'pallet.scanned', ...ids });
+      if (next.results[0]!.status !== 'accepted') throw new Error(`${c.task.kind}: ${next.results[0]!.reason}`);
       commands.push(...next.commands);
       seen.push(...next.commands);
     }
     return seen.map((c) => c.body);
   }
+  /** Brings a truck with goods from outside to a site's dock. The goods are still on it. */
+  async function deliver(truckId: string, siteId: string, pallets: number) {
+    const order = await device({ type: 'order.received', truckId, carrier: 'Test', customer: 'Supplier', originSiteId: null, destSiteId: siteId, origin: 'Leeds', destination: siteId, pallets, dueAt: new Date(Date.now() + 36e5).toISOString() });
+    const { shipmentId } = order.commands.map((c) => c.body).find((c) => c.type === 'order.accepted')!;
+    const at = await device({ type: 'shipment.picked', shipmentId }, { type: 'shipment.collected', shipmentId }, { type: 'truck.inbound', truckId, siteId }, { type: 'gate.arrived', truckId, siteId });
+    const { dockId } = at.commands.map((c) => c.body).find((c) => c.type === 'truck.dock') as { dockId: string };
+    return { shipmentId, receiptId: shipmentId.replace('SHP', 'RCP'), dockId, docked: await device({ type: 'dock.arrived', truckId, dockId }) };
+  }
   const bootstrap = async () => (await request('GET', '/device/v1/bootstrap', { headers: auth })).body as import('@warehoused/contracts').DeviceBootstrap;
-  return { app, base, database, close, credentials, request, login, cookies, device, arrive, work, bootstrap, auth };
+  return { app, base, database, close, credentials, request, login, cookies, device, arrive, deliver, work, bootstrap, auth };
 }
 export type Harness = Awaited<ReturnType<typeof start>>;

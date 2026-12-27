@@ -11,6 +11,7 @@ import { DeviceEvents } from '../../platform/device-events.js';
 import { assertVersion, conflict, notFound } from '../../platform/errors.js';
 import { changed, command, emit, EventBus } from '../../platform/events.js';
 import { assertSite, canSee, CurrentUser, IdempotencyKey, Route, ZodBody } from '../../platform/http.js';
+import { InventoryModule, InventoryService } from '../inventory/index.js';
 import { ShipmentsModule, ShipmentsService } from '../shipments/index.js';
 import { docks, visits } from './schema.js';
 import { suggestDocks } from './suggest.js';
@@ -22,6 +23,7 @@ type Visit = typeof visits.$inferSelect;
 export class YardService {
   constructor(
     @Inject(DB) private readonly database: Database, @Inject(Clock) private readonly clock: Clock, @Inject(ShipmentsService) private readonly shipments: ShipmentsService,
+    @Inject(InventoryService) private readonly inventory: InventoryService,
     @Inject(EventBus) bus: EventBus, @Inject(DeviceEvents) devices: DeviceEvents,
   ) {
     devices.handle('gate.arrived', (e, tx) => this.arrive(tx, e.truckId, e.siteId, e.at));
@@ -46,7 +48,7 @@ export class YardService {
       await this.saveVisit(tx, visit.id, { state: 'departed' });
     });
     bus.on('task.completed.v1', 'yard.task', async ({ task }, tx) => {
-      if (task.kind === 'move' || !task.truckId) return;
+      if ((task.kind !== 'load' && task.kind !== 'unload') || !task.truckId) return;
       const visit = await this.visitOf(tx, task.truckId);
       const saved = await this.saveVisit(tx, visit.id, { done: visit.done + 1 });
       if (saved.done >= saved.total && !visit.held) await this.finish(tx, visit.id);
@@ -102,7 +104,7 @@ export class YardService {
   private async fill(tx: Tx, siteId: string) {
     const queue = await tx.select().from(visits).where(and(eq(visits.siteId, siteId), eq(visits.state, 'queued'))).orderBy(asc(visits.arrivedAt));
     for (const visit of queue.filter((v) => !v.held)) {
-      const [best] = suggestDocks(await this.siteDocks(tx, siteId), 0, visit.stageSlot);
+      const [best] = suggestDocks(await this.siteDocks(tx, siteId), 0, visit.stageSlot, await this.goodsAt(tx, visit));
       if (!best) break;
       await this.sendToDock(tx, visit, best.id);
     }
@@ -169,8 +171,9 @@ export class YardService {
   }
   async suggest(truckId: string, idleForklifts: number) {
     const visit = await this.openVisit(truckId);
-    return suggestDocks((await this.docks()).filter((d) => d.siteId === visit.siteId), idleForklifts, visit.stageSlot);
+    return suggestDocks((await this.docks()).filter((d) => d.siteId === visit.siteId), idleForklifts, visit.stageSlot, await this.goodsAt(this.database.db, visit));
   }
+  private async goodsAt(tx: Tx, visit: { purpose: string; shipmentId: string }) { return visit.purpose === 'load' ? this.inventory.stagedAt(tx, visit.shipmentId) : null; }
 }
 
 @ApiTags('yard')
@@ -195,7 +198,7 @@ class YardController {
   }
 }
 
-@Module({ imports: [ShipmentsModule], controllers: [YardController], providers: [YardService], exports: [YardService] })
+@Module({ imports: [InventoryModule, ShipmentsModule], controllers: [YardController], providers: [YardService], exports: [YardService] })
 export class YardModule {}
 
 export async function seedYard(tx: Tx) {

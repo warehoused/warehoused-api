@@ -11,8 +11,10 @@ import { DeviceService } from './modules/device/index.js';
 import { FleetService, seedFleet } from './modules/fleet/index.js';
 import { IdentityService, seedIdentity, type DemoCredentials } from './modules/identity/index.js';
 import { seedInventory } from './modules/inventory/index.js';
+import { ReceivingService } from './modules/receiving/index.js';
 import { seedShipments } from './modules/shipments/index.js';
 import { seedSites } from './modules/sites/index.js';
+import { seedStorage } from './modules/storage/index.js';
 import { seedYard, YardService } from './modules/yard/index.js';
 import { Clock } from './platform/clock.js';
 import { Commands } from './platform/commands.js';
@@ -44,6 +46,7 @@ export class DemoService implements OnApplicationBootstrap, OnApplicationShutdow
     @Inject(CONFIG) private readonly config: Config, @Inject(DB) private readonly database: Database, @Inject(UnitOfWork) private readonly uow: UnitOfWork, @Inject(Clock) private readonly clock: Clock,
     @Inject(IdentityService) private readonly identity: IdentityService, @Inject(AlertsService) private readonly alerts: AlertsService, @Inject(YardService) private readonly yard: YardService,
     @Inject(FleetService) private readonly fleet: FleetService, @Inject(DeviceService) private readonly device: DeviceService,
+    @Inject(ReceivingService) private readonly receiving: ReceivingService,
   ) {}
 
   async onApplicationBootstrap() {
@@ -59,6 +62,12 @@ export class DemoService implements OnApplicationBootstrap, OnApplicationShutdow
         this.log.log(`Demo data created. Sign-in details are in ${file}`);
       }
     }
+    // Demo data from before positions existed cannot be placed in racks, so it is made anew. Accounts stay.
+    const placed = await this.database.db.execute(sql`select 1 from storage.places limit 1`) as unknown as { rows: unknown[] };
+    if (seeded.rows.length && !placed.rows.length && this.config.demo) {
+      await this.uow.run((tx) => this.reset(tx));
+      this.log.log('Demo stock was rebuilt for this version. Accounts and passwords are unchanged');
+    }
     this.timer = setInterval(() => void this.tick().catch((err) => this.log.error(err)), 2000);
     this.timer.unref();
   }
@@ -69,7 +78,7 @@ export class DemoService implements OnApplicationBootstrap, OnApplicationShutdow
     this.ticking = true;
     this.lastTick = this.clock.ms();
     try {
-      await this.uow.run(async (tx) => { await this.yard.tick(tx); await this.alerts.tick(tx); });
+      await this.uow.run(async (tx) => { await this.yard.tick(tx); await this.alerts.tick(tx); await this.receiving.tick(tx); });
     } finally { this.ticking = false; }
   }
 
@@ -80,7 +89,7 @@ export class DemoService implements OnApplicationBootstrap, OnApplicationShutdow
     await seedSites(tx);
     await seedYard(tx);
     await seedFleet(tx, rand);
-    await seedInventory(tx, now, rand);
+    await seedStorage(tx, await seedInventory(tx, now, rand));
     await seedShipments(tx, now, SITE_LAYOUTS.map((s) => s.id), rand);
     await this.alerts.checkStock(tx);
   }
@@ -97,7 +106,7 @@ export class DemoService implements OnApplicationBootstrap, OnApplicationShutdow
   }
   /** Rebuilds the yard. Accounts, device keys and the audit log are kept. */
   async reset(tx: Tx) {
-    await tx.execute(sql`truncate sites.sites, yard.docks, yard.visits, fleet.trucks, fleet.forklifts, fleet.tasks, inventory.stock_rules, inventory.pallets, inventory.skus, inventory.movements, shipments.shipments, alerts.alerts`);
+    await tx.execute(sql`truncate sites.sites, yard.docks, yard.visits, fleet.trucks, fleet.forklifts, fleet.tasks, inventory.stock_rules, inventory.pallets, inventory.skus, inventory.ledger, storage.aisles, storage.places, receiving.receipts, shipments.shipments, alerts.alerts`);
     await this.seed(tx);
     await this.device.resetState(tx, this.clock.now());
     await command(tx, { type: 'demo.reset' });

@@ -7,7 +7,7 @@ export function suggestForklifts(forklifts: ForkliftDto[], dockId: string, where
   const { siteId, index } = parseDockId(dockId);
   const site = siteLayout(siteId);
   const flip = site.flipped ? -1 : 1;
-  const scored = forklifts.filter((f) => f.siteId === siteId && f.status !== 'fault').map((f) => {
+  const scored = forklifts.filter((f) => f.siteId === siteId && f.kind === 'forklift' && f.status !== 'fault').map((f) => {
     const seen = where(f.id);
     const local = seen ? { x: (seen.x - site.center.x) * flip, z: (seen.z - site.center.z) * flip } : parkingPose(site, f.slot);
     const distance = Math.hypot(local.x - dockX(site, index), local.z - YARD.dockWallZ);

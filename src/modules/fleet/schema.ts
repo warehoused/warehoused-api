@@ -16,6 +16,7 @@ export const trucks = fleetSchema.table('trucks', {
 export const forklifts = fleetSchema.table('forklifts', {
   id: text('id').primaryKey(),
   siteId: text('site_id').notNull(),
+  kind: text('kind').$type<ForkliftDto['kind']>().notNull().default('forklift'),
   model: text('model').notNull(),
   operator: text('operator').notNull(),
   slot: integer('slot').notNull(),
@@ -40,7 +41,9 @@ export const tasks = fleetSchema.table('tasks', {
   truckId: text('truck_id'),
   dockId: text('dock_id'),
   from: jsonb('from').$type<Spot>().notNull(),
-  to: jsonb('to').$type<Spot>().notNull(),
+  to: jsonb('to').$type<Spot>(),
   look: text('look').notNull(),
+  units: integer('units').notNull().default(0),
+  priority: integer('priority').notNull().default(0),
   version: integer('version').notNull().default(1),
 }, (t) => [index('tasks_open').on(t.siteId, t.status), uniqueIndex('tasks_one_per_forklift').on(t.forkliftId).where(sql`${t.status} = 'assigned'`)]);
