@@ -1,5 +1,5 @@
-import { bigserial, doublePrecision, index, integer, pgSchema, primaryKey, text } from 'drizzle-orm/pg-core';
-import type { Area, MovementDto, PalletDto, PalletLook, Speed } from '@warehoused/contracts';
+import { bigserial, boolean, doublePrecision, index, integer, jsonb, pgSchema, primaryKey, text } from 'drizzle-orm/pg-core';
+import type { Area, CaseLine, MovementDto, PalletDto, PalletLook, Speed } from '@warehoused/contracts';
 import { isoTime } from '../../platform/schema.js';
 
 export const inventorySchema = pgSchema('inventory');
@@ -12,6 +12,8 @@ export const skus = inventorySchema.table('skus', {
   speed: text('speed').$type<Speed>().notNull().default('medium'),
   unitsPerPallet: integer('units_per_pallet').notNull(),
   unitKg: doublePrecision('unit_kg').notNull(),
+  /** Days it keeps. Null for goods that do not expire. */
+  shelfDays: integer('shelf_days'),
 });
 /** Which site stocks which SKU, and the level that triggers an alert. */
 export const stockRules = inventorySchema.table('stock_rules', {
@@ -27,6 +29,13 @@ export const pallets = inventorySchema.table('pallets', {
   weightKg: doublePrecision('weight_kg').notNull(),
   lot: text('lot').notNull(),
   receivedAt: isoTime('received_at'),
+  expiresAt: isoTime('expires_at'),
+  countedAt: isoTime('counted_at'),
+  counting: boolean('counting').notNull().default(false),
+  /** Units an order picker is on the way to take. */
+  promised: integer('promised').notNull().default(0),
+  hold: jsonb('hold').$type<PalletDto['hold']>(),
+  contents: jsonb('contents').$type<CaseLine[]>(),
   status: text('status').$type<PalletDto['status']>().notNull(),
   /** The place it stands in, or stood in until it was picked up. */
   placeId: text('place_id'),

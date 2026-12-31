@@ -20,9 +20,9 @@ Without `DATABASE_URL` it uses an embedded PostgreSQL in `.data`, fills it with 
 
 ## Modules
 
-`identity`, `sites`, `storage`, `inventory`, `receiving`, `shipments`, `yard`, `fleet`, `device`, `alerts`, `insights`, `realtime`.
+`identity`, `sites`, `storage`, `inventory`, `receiving`, `control`, `shipments`, `yard`, `fleet`, `device`, `alerts`, `insights`, `realtime`.
 
-`storage` owns positions and aisles, `inventory` owns pallets and the movement ledger, `receiving` owns deliveries, and `fleet` hands out all physical work.
+`storage` owns positions and aisles, `inventory` owns pallets and the movement ledger, `receiving` owns deliveries, `control` owns counts and decides about refills, damage and expiry, and `fleet` hands out all physical work.
 
 Rules that keep them separable:
 
@@ -62,4 +62,4 @@ To split a module out: move its folder and schema, replace `InProcessBus` with a
 
 ## Upgrading from 0.1
 
-Migrations run at start. In demo mode, stock from 0.1 has no positions, so demo data is rebuilt once. Accounts, passwords and the audit log stay. Clients and devices must move to contracts 0.2 at the same time.
+Migrations run at start. In demo mode, stock from before 0.3 has no pick faces or expiry dates, so demo data is rebuilt once. Accounts, passwords and the audit log stay. Clients and devices must move to contracts 0.3 at the same time.

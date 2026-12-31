@@ -2,7 +2,7 @@ import { Controller, Get, HttpCode, Inject, Injectable, Module, Param, Post, Que
 import { ApiTags } from '@nestjs/swagger';
 import { and, desc, eq, gt, ilike, lt, ne, or, sql } from 'drizzle-orm';
 import { z } from 'zod';
-import { HOLD_SLOTS, ReceiptDto, ResolveBody, SITE_IDS, type ReceiptLineDto, type ShipmentDto, type UserDto } from '@warehoused/contracts';
+import { ReceiptDto, ResolveBody, type ReceiptLineDto, type ShipmentDto, type UserDto } from '@warehoused/contracts';
 import { Clock } from '../../platform/clock.js';
 import { Commands } from '../../platform/commands.js';
 import { DB, type Database, type Tx } from '../../platform/db.js';
@@ -32,6 +32,7 @@ export class ReceivingService {
       const [row] = await tx.select().from(receipts).where(eq(receipts.shipmentId, visit.shipmentId));
       if (row) await this.save(tx, row, { status: 'unloading', arrivedAt: this.clock.now() });
     });
+    bus.on('hold.resolved.v1', 'receiving.hold', (decision, tx) => this.decided(tx, decision));
     bus.on('task.completed.v1', 'receiving.task', (done, tx) => this.follow(tx, done));
   }
 
@@ -81,14 +82,14 @@ export class ReceivingService {
     await request(damaged ? 'quarantine' : 'putaway');
   }
 
-  async resolve(tx: Tx, id: string, { palletId, action }: z.infer<typeof ResolveBody>, actor: string, reason = 'Returned to the supplier') {
+  async resolve(tx: Tx, id: string, { palletId, action }: z.infer<typeof ResolveBody>, actor: string) {
     const row = await this.row(tx, id);
     const line = row.lines.find((l) => l.palletId === palletId);
     if (!line?.issue || line.resolution) throw conflict(`${palletId} has nothing left to decide`);
     if (line.issue === 'damaged') {
       if (action === 'accept') throw conflict('A damaged pallet is either released to stock or returned');
       if (line.state !== 'quarantined') throw conflict(`${palletId} is still on its way to quarantine`);
-      if (action === 'release') await this.inventory.releaseHold(tx, palletId, actor); else await this.inventory.sendBack(tx, palletId, reason, actor);
+      if (action === 'release') await this.inventory.releaseHold(tx, palletId, actor); else await this.inventory.sendBack(tx, palletId, 'Returned to the supplier', actor);
     } else if (action !== 'accept') throw conflict('A quantity difference can only be accepted');
     const lines = row.lines.map((l) => (l === line ? { ...l, state: action === 'return' ? 'returned' as const : l.state, resolution: ({ accept: 'accepted', release: 'released', return: 'returned' } as const)[action] } : l));
     return this.save(tx, row, { lines });
@@ -100,12 +101,11 @@ export class ReceivingService {
     for (const row of await tx.select().from(receipts).where(and(gt(receipts.openIssues, 0), lt(receipts.checkedAt, old)))) {
       for (const l of row.lines) if (l.issue && l.issue !== 'damaged' && !l.resolution) await this.resolve(tx, row.id, { palletId: l.palletId, action: 'accept' }, SYSTEM);
     }
-    for (const siteId of SITE_IDS) {
-      const held = await this.storage.held(tx, siteId);
-      if (held.length < HOLD_SLOTS - 2) continue;
-      const [row] = await tx.select().from(receipts).where(and(eq(receipts.siteId, siteId), sql`${receipts.lines} @> ${JSON.stringify([{ palletId: held[0] }])}::jsonb`)).orderBy(desc(receipts.id));
-      if (row) await this.resolve(tx, row.id, { palletId: held[0]!, action: 'return' }, SYSTEM, 'Quarantine was full, oldest pallet returned');
-    }
+  }
+  /** Quarantined goods can also be decided about on the pallet itself. */
+  private async decided(tx: Tx, { palletId, action }: DomainEvents['hold.resolved.v1']) {
+    const [row] = await tx.select().from(receipts).where(and(gt(receipts.openIssues, 0), sql`${receipts.lines} @> ${JSON.stringify([{ palletId, issue: 'damaged', resolution: null }])}::jsonb`));
+    if (row) await this.save(tx, row, { lines: row.lines.map((l) => (l.palletId === palletId ? { ...l, state: action === 'returned' ? 'returned' as const : l.state, resolution: action } : l)) });
   }
 
   private async row(tx: Tx, id: string) {

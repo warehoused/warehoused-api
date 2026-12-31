@@ -21,10 +21,21 @@ export interface DomainEvents {
   'visit.docked.v1': { visit: VisitDto };
   /** Every pallet of an outbound shipment waits in a lane. */
   'shipment.staged.v1': { shipmentId: string };
-  'task.requested.v1': { task: Pick<TaskDto, 'siteId' | 'kind' | 'palletId' | 'from' | 'to' | 'look' | 'units'> & { shipmentId?: string } };
+  'task.requested.v1': { task: Pick<TaskDto, 'siteId' | 'kind' | 'palletId' | 'from' | 'to' | 'look' | 'units'> & { shipmentId?: string; priority?: number } };
+  /** Something that held work up has changed, such as a refilled pick face. */
+  'work.ready.v1': { siteId: string };
   /** `actor` is the equipment that did the work. */
-  'task.completed.v1': { task: TaskDto; actor: string; check?: { units: number; damaged: boolean }; missing?: true };
+  'task.completed.v1': { task: TaskDto; actor: string; check?: { units: number; damaged: boolean }; count?: number; missing?: true };
   'receipt.issues.v1': { siteId: string; receiptId: string; open: number; detail: string };
+  /** Pick faces were added or removed. */
+  'storage.faces.v1': { siteId: string };
+  /** Cases left or reached the pick faces of a product. `urgent`: an order is waiting for them. */
+  'face.changed.v1': { siteId: string; skuId: string; urgent: boolean };
+  /** A pick face is nearly empty and there is nothing to refill it with. */
+  'face.low.v1': { siteId: string; skuId: string; sku: string; low: boolean };
+  'hold.resolved.v1': { palletId: string; siteId: string; action: 'released' | 'returned' | 'written_off' };
+  'holds.changed.v1': { siteId: string; expired: number };
+  'count.review.v1': { siteId: string; countId: string; open: boolean; detail: string };
   'storage.capacity.v1': { siteId: string; capacity: number };
   'stock.level.v1': { line: StockLineDto };
   'dock.blocked.v1': { siteId: string; dockId: string; name: string; blocked: boolean };

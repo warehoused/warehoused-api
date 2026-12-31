@@ -68,14 +68,15 @@ export async function start(config: Partial<Config> = {}) {
     return { shipmentId, dockId: dock?.dockId ?? null, reply };
   }
   /** Completes every task handed out until none are left. */
-  async function work(reply: DeviceEventReply, report?: (task: TaskDto) => { units?: number; damaged?: boolean; missing?: boolean } | undefined) {
+  async function work(reply: DeviceEventReply, report?: (task: TaskDto) => { units?: number; damaged?: boolean; missing?: boolean; skip?: boolean } | undefined) {
     const commands = [...reply.commands];
     const seen = [...commands];
     while (commands.length) {
       const c = commands.shift()!.body;
       if (c.type !== 'forklift.task') continue;
       const ids = { taskId: c.task.id, forkliftId: c.forkliftId }, said = report?.(c.task);
-      const next = await device(said?.missing ? { type: 'pallet.missing', ...ids } : c.task.kind === 'check' ? { type: 'pallet.checked', ...ids, units: said?.units ?? c.task.units, damaged: said?.damaged ?? false } : { type: 'pallet.scanned', ...ids });
+      if (said?.skip) continue;
+      const next = await device(said?.missing ? { type: 'pallet.missing', ...ids } : c.task.kind === 'count' ? { type: 'pallet.counted', ...ids, units: said?.units ?? c.task.units } : c.task.kind === 'check' ? { type: 'pallet.checked', ...ids, units: said?.units ?? c.task.units, damaged: said?.damaged ?? false } : { type: 'pallet.scanned', ...ids });
       if (next.results[0]!.status !== 'accepted') throw new Error(`${c.task.kind}: ${next.results[0]!.reason}`);
       commands.push(...next.commands);
       seen.push(...next.commands);

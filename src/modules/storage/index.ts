@@ -1,9 +1,9 @@
 import { Controller, Get, HttpCode, Inject, Injectable, Module, Param, Post, Put } from '@nestjs/common';
 import { ApiTags } from '@nestjs/swagger';
-import { and, asc, count, eq, ilike, inArray, ne, or, sql } from 'drizzle-orm';
+import { and, asc, count, eq, ilike, inArray, isNotNull, isNull, ne, or, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import {
-  AisleBody, AisleDto, AislePreview, AREA_INFO, defaultAisles, LANE_SLOTS, parsePlace, PlaceDto, placeName, placePoint, rackCapacity, rackGrid, SITE_IDS, siteLayout, sitePlaces,
+  AisleBody, AisleDto, AislePreview, AREA_INFO, defaultAisles, FACES_PER_PRODUCT, LANE_SLOTS, parsePlace, PlaceDto, placeName, placePoint, rackCapacity, rackGrid, SITE_IDS, siteLayout, sitePlaces,
   type Suggestion, type UserDto,
 } from '@warehoused/contracts';
 import { Clock } from '../../platform/clock.js';
@@ -15,6 +15,7 @@ import { assertSite, canSee, CurrentUser, IdempotencyKey, Route, ZodBody } from 
 import { rankPlaces, type Goods } from './choose.js';
 import { aisles, places } from './schema.js';
 
+const EMPTY = { status: 'free', palletId: null, skuId: null, since: null, expiresAt: null, countedAt: null } as const;
 type Config = Omit<z.infer<typeof AisleBody>, 'expectedVersion'>;
 
 /** Rack positions, lanes, quarantine spots and yard slots, and which pallet stands where. */
@@ -29,8 +30,8 @@ export class StorageService {
     return rows;
   }
   /** Keeps a place for a pallet that is on its way. */
-  async reserve(tx: Tx, placeId: string, pallet: { id: string; skuId: string }) {
-    const [row] = await this.save(tx, and(eq(places.id, placeId), eq(places.status, 'free')), { status: 'reserved', palletId: pallet.id, skuId: pallet.skuId });
+  async reserve(tx: Tx, placeId: string, pallet: { id: string; skuId: string; expiresAt?: string | null; countedAt?: string | null }) {
+    const [row] = await this.save(tx, and(eq(places.id, placeId), eq(places.status, 'free')), { status: 'reserved', palletId: pallet.id, skuId: pallet.skuId, expiresAt: pallet.expiresAt ?? null, countedAt: pallet.countedAt ?? null });
     if (row) return placeId;
     const [now] = await tx.select().from(places).where(eq(places.id, placeId));
     if (!now) throw notFound('Place', placeId);
@@ -43,19 +44,52 @@ export class StorageService {
     if (!row) throw conflict(`${placeName(placeId)} was not kept for ${palletId}`);
   }
   async leave(tx: Tx, palletId: string) {
-    await this.save(tx, and(eq(places.palletId, palletId), eq(places.status, 'occupied')), { status: 'free', palletId: null, skuId: null, since: null });
+    await this.save(tx, and(eq(places.palletId, palletId), eq(places.status, 'occupied')), EMPTY);
   }
   async release(tx: Tx, palletId: string, kind?: PlaceDto['kind']) {
-    await this.save(tx, and(eq(places.palletId, palletId), eq(places.status, 'reserved'), kind ? eq(places.kind, kind) : undefined), { status: 'free', palletId: null, skuId: null, since: null });
+    await this.save(tx, and(eq(places.palletId, palletId), eq(places.status, 'reserved'), kind ? eq(places.kind, kind) : undefined), EMPTY);
   }
   async reserved(tx: Tx, palletId: string, kind: PlaceDto['kind']) {
     const [row] = await tx.select({ id: places.id }).from(places).where(and(eq(places.palletId, palletId), eq(places.status, 'reserved'), eq(places.kind, kind)));
     return row?.id ?? null;
   }
 
+  /** Repeats dates that changed on a pallet at the place it stands in. */
+  async dates(tx: Tx, palletId: string, patch: { expiresAt?: string | null; countedAt?: string | null }) {
+    await this.save(tx, and(eq(places.palletId, palletId), eq(places.status, 'occupied')), patch);
+  }
+
+  /** The pallet standing in a place, if any. */
+  async standing(tx: Tx, placeId: string) {
+    const [row] = await tx.select({ palletId: places.palletId }).from(places).where(and(eq(places.id, placeId), eq(places.status, 'occupied')));
+    return row?.palletId ?? null;
+  }
+  async place(id: string) {
+    const [row] = await this.database.db.select().from(places).where(eq(places.id, id));
+    if (!row) throw notFound('Place', id);
+    return PlaceDto.parse(row);
+  }
+
+  // ---------------------------------------------------------- pick faces
+  async faces(tx: Tx, siteId?: string) {
+    return (await tx.select().from(places).where(and(isNotNull(places.face), siteId ? eq(places.siteId, siteId) : undefined)).orderBy(asc(places.id))).map((p) => PlaceDto.parse(p));
+  }
+  /** Gives products without pick faces free ground positions in the aisles meant for picking. */
+  async assignFaces(tx: Tx, siteId: string, goods: { skuId: string; area: AisleDto['area'] }[]) {
+    const have = new Set((await this.faces(tx, siteId)).map((f) => f.face));
+    const aisles = (await this.aisles(tx, siteId)).filter((a) => a.picks && a.status === 'open');
+    for (const g of goods.filter((x) => !have.has(x.skuId))) {
+      const letters = aisles.filter((a) => a.area === g.area).map((a) => a.letter);
+      if (!letters.length) continue;
+      const free = await tx.select({ id: places.id }).from(places)
+        .where(and(eq(places.siteId, siteId), eq(places.kind, 'rack'), eq(places.level, 1), eq(places.status, 'free'), isNull(places.face), inArray(places.aisle, letters))).orderBy(asc(places.id)).limit(FACES_PER_PRODUCT);
+      if (free.length) await this.save(tx, inArray(places.id, free.map((f) => f.id)), { face: g.skuId });
+    }
+  }
+
   // ---------------------------------------------------------- choosing
   private async free(tx: Tx, siteId: string, kind: PlaceDto['kind']) {
-    return (await tx.select({ id: places.id }).from(places).where(and(eq(places.siteId, siteId), eq(places.kind, kind), eq(places.status, 'free'))).orderBy(asc(places.id))).map((p) => p.id);
+    return (await tx.select({ id: places.id }).from(places).where(and(eq(places.siteId, siteId), eq(places.kind, kind), eq(places.status, 'free'), isNull(places.face))).orderBy(asc(places.id))).map((p) => p.id);
   }
   async aisles(tx: Tx = this.database.db, siteId?: string) {
     return (await tx.select().from(aisles).where(siteId ? eq(aisles.siteId, siteId) : undefined).orderBy(asc(aisles.id))).map((a) => AisleDto.parse(a));
@@ -90,7 +124,7 @@ export class StorageService {
     const rows = await tx.select({
       siteId: places.siteId, area: aisles.area, total: sql<number>`count(*)::int`, free: sql<number>`(count(*) filter (where ${places.status} = 'free'))::int`,
     }).from(places).innerJoin(aisles, and(eq(aisles.siteId, places.siteId), eq(aisles.letter, places.aisle)))
-      .where(and(eq(places.kind, 'rack'), eq(aisles.status, 'open'), sql`${places.level} <= ${aisles.levels}`, siteId ? eq(places.siteId, siteId) : undefined)).groupBy(places.siteId, aisles.area);
+      .where(and(eq(places.kind, 'rack'), isNull(places.face), eq(aisles.status, 'open'), sql`${places.level} <= ${aisles.levels}`, siteId ? eq(places.siteId, siteId) : undefined)).groupBy(places.siteId, aisles.area);
     return rows;
   }
   async closedAisles(tx: Tx, siteId: string) { return (await this.aisles(tx, siteId)).filter((a) => a.status === 'closed').map((a) => a.id); }
@@ -110,6 +144,8 @@ export class StorageService {
     if (above.length) problems.push(`${above.length} ${above.length === 1 ? 'pallet stands' : 'pallets stand'} above level ${next.levels}. Move them first`);
     if (next.area !== now.area && used.length) problems.push(`${used.length} ${used.length === 1 ? 'pallet needs' : 'pallets need'} the ${AREA_INFO[now.area].name.toLowerCase()} area. Empty the aisle first`);
     const coming = used.filter((p) => p.status === 'reserved').length;
+    if (now.picks && (!next.picks || next.area !== now.area) && used.some((p) => p.status === 'reserved' && p.face)) problems.push('A pallet is on its way to a pick face here');
+    if (next.picks !== now.picks) effects.push(next.picks ? 'Free ground positions become pick faces for products that have none' : 'Its pick faces become normal positions. Products without another pick face are shipped as full pallets only');
     if (next.status === 'closed' && now.status === 'open' && coming) problems.push(`${coming} ${coming === 1 ? 'pallet is' : 'pallets are'} on the way to this aisle`);
     if (next.levels !== now.levels) effects.push(`${Math.abs(next.levels - now.levels) * bays} positions ${next.levels > now.levels ? 'added' : 'removed'}`);
     if (next.area !== now.area) effects.push(`Set to ${AREA_INFO[next.area].celsius} °C for ${AREA_INFO[next.area].name.toLowerCase()} goods`);
@@ -118,11 +154,16 @@ export class StorageService {
     return { allowed: !problems.length, problems, effects, positions: next.levels * bays, occupied: used.length };
   }
   async configure(tx: Tx, id: string, { expectedVersion, ...next }: z.infer<typeof AisleBody>) {
-    assertVersion(await this.aisle(id, tx), expectedVersion);
+    const before = await this.aisle(id, tx);
+    assertVersion(before, expectedVersion);
     const check = await this.preview(tx, id, next);
     if (!check.allowed) throw conflict(check.problems.join('. '));
     const [row] = await tx.update(aisles).set({ ...next, version: sql`${aisles.version} + 1` }).where(eq(aisles.id, id)).returning();
     const dto = await changed(tx, 'aisle', row);
+    if (before.picks !== dto.picks || (dto.picks && (before.area !== dto.area || before.status !== dto.status))) {
+      if (!dto.picks || before.area !== dto.area) await this.save(tx, and(eq(places.siteId, dto.siteId), eq(places.aisle, dto.letter), isNotNull(places.face)), { face: null });
+      await emit(tx, 'storage.faces.v1', { siteId: dto.siteId });
+    }
     await emit(tx, 'storage.capacity.v1', { siteId: dto.siteId, capacity: await this.capacity(tx, dto.siteId) });
     return dto;
   }
@@ -165,11 +206,11 @@ class StorageController {
 export class StorageModule {}
 
 /** Creates every position. `stock` says which pallet starts where. */
-export async function seedStorage(tx: Tx, stock: Map<string, { palletId: string; skuId: string; since: string }>) {
+export async function seedStorage(tx: Tx, { stock, faces }: { stock: Map<string, { palletId: string; skuId: string; since: string; expiresAt: string | null; countedAt: string | null }>; faces: Map<string, string> }) {
   await tx.insert(aisles).values(SITE_IDS.flatMap((id) => defaultAisles(id)));
   const rows = SITE_IDS.flatMap((siteId) => sitePlaces(siteId).map((id): typeof places.$inferInsert => {
     const p = parsePlace(id), s = stock.get(id);
-    return { id, siteId, kind: p.kind, aisle: p.kind === 'rack' ? p.aisle : null, level: p.kind === 'rack' ? p.level : null, ...(s && { status: 'occupied', ...s }) };
+    return { id, siteId, kind: p.kind, aisle: p.kind === 'rack' ? p.aisle : null, level: p.kind === 'rack' ? p.level : null, face: faces.get(id) ?? null, ...(s && { status: 'occupied', ...s }) };
   }));
   for (let i = 0; i < rows.length; i += 500) await tx.insert(places).values(rows.slice(i, i + 500));
 }

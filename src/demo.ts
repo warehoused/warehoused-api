@@ -7,6 +7,7 @@ import type { z } from 'zod';
 import { DemoSpeedBody, IncidentBody, SITE_LAYOUTS, type UserDto } from '@warehoused/contracts';
 import { CONFIG, type Config } from './config.js';
 import { AlertsService } from './modules/alerts/index.js';
+import { ControlService } from './modules/control/index.js';
 import { DeviceService } from './modules/device/index.js';
 import { FleetService, seedFleet } from './modules/fleet/index.js';
 import { IdentityService, seedIdentity, type DemoCredentials } from './modules/identity/index.js';
@@ -50,7 +51,7 @@ export class DemoService implements OnApplicationBootstrap, OnApplicationShutdow
     @Inject(CONFIG) private readonly config: Config, @Inject(DB) private readonly database: Database, @Inject(UnitOfWork) private readonly uow: UnitOfWork, @Inject(Clock) private readonly clock: Clock,
     @Inject(IdentityService) private readonly identity: IdentityService, @Inject(AlertsService) private readonly alerts: AlertsService, @Inject(YardService) private readonly yard: YardService,
     @Inject(FleetService) private readonly fleet: FleetService, @Inject(DeviceService) private readonly device: DeviceService,
-    @Inject(ReceivingService) private readonly receiving: ReceivingService,
+    @Inject(ReceivingService) private readonly receiving: ReceivingService, @Inject(ControlService) private readonly control: ControlService,
   ) {}
 
   async onApplicationBootstrap() {
@@ -70,8 +71,8 @@ export class DemoService implements OnApplicationBootstrap, OnApplicationShutdow
       this.credentials = await readFile(join(this.config.dataDir, 'demo-credentials.json'), 'utf8').then((text) => JSON.parse(text) as DemoCredentials, () => null);
       if (!this.credentials) this.log.warn('The demo accounts cannot be shown, because demo-credentials.json is missing');
     }
-    // Demo data from before positions existed cannot be placed in racks, so it is made anew. Accounts stay.
-    const placed = await this.database.db.execute(sql`select 1 from storage.places limit 1`) as unknown as { rows: unknown[] };
+    // Demo data from before pick faces existed has no pickers, dates or lots, so it is made anew. Accounts stay.
+    const placed = await this.database.db.execute(sql`select 1 from storage.places where face is not null limit 1`) as unknown as { rows: unknown[] };
     if (seeded.rows.length && !placed.rows.length && this.config.demo) {
       await this.uow.run((tx) => this.reset(tx));
       this.log.log('Demo stock was rebuilt for this version. Accounts and passwords are unchanged');
@@ -100,7 +101,7 @@ export class DemoService implements OnApplicationBootstrap, OnApplicationShutdow
     this.ticking = true;
     this.lastTick = this.clock.ms();
     try {
-      await this.uow.run(async (tx) => { await this.yard.tick(tx); await this.alerts.tick(tx); await this.receiving.tick(tx); });
+      await this.uow.run(async (tx) => { await this.yard.tick(tx); await this.alerts.tick(tx); await this.receiving.tick(tx); await this.control.tick(tx); });
     } finally { this.ticking = false; }
   }
 
@@ -120,15 +121,18 @@ export class DemoService implements OnApplicationBootstrap, OnApplicationShutdow
     await this.device.setSpeed(tx, body.speed ?? this.device.speed, body.paused ?? this.device.paused);
     return { speed: this.device.speed, paused: this.device.paused };
   }
-  async incident(tx: Tx, body: z.infer<typeof IncidentBody>) {
+  async incident(tx: Tx, body: z.infer<typeof IncidentBody>, actor: string) {
     if (!SITE_LAYOUTS.some((s) => s.id === body.siteId)) throw new DomainError('not_found', `Site ${body.siteId} does not exist`);
     if (body.kind === 'dock_blocked') return { type: 'dock', id: (await this.yard.block(tx, body.siteId, 15)).id };
     if (body.kind === 'forklift_fault') return { type: 'forklift', id: (await this.fleet.breakDown(tx, body.siteId, 60)).id };
+    if (body.kind === 'pallet_damaged') return { type: 'pallet', id: (await this.control.damageSomething(tx, body.siteId, actor)).id };
+    if (body.kind === 'lot_expired') return { type: 'pallet', id: await this.control.expireLot(tx, body.siteId) };
+    if (body.kind === 'bin_miscounted') return { type: 'count', id: (await this.control.miscount(tx, body.siteId)).id };
     return { type: 'truck', id: (await this.fleet.delayTruck(tx, body.siteId, 45)).id };
   }
   /** Rebuilds the yard. Accounts, device keys and the audit log are kept. */
   async reset(tx: Tx) {
-    await tx.execute(sql`truncate sites.sites, yard.docks, yard.visits, fleet.trucks, fleet.forklifts, fleet.tasks, inventory.stock_rules, inventory.pallets, inventory.skus, inventory.ledger, storage.aisles, storage.places, receiving.receipts, shipments.shipments, alerts.alerts`);
+    await tx.execute(sql`truncate sites.sites, yard.docks, yard.visits, fleet.trucks, fleet.forklifts, fleet.tasks, inventory.stock_rules, inventory.pallets, inventory.skus, inventory.ledger, storage.aisles, storage.places, receiving.receipts, control.counts, shipments.shipments, alerts.alerts`);
     await this.seed(tx);
     await this.device.resetState(tx, this.clock.now());
     await command(tx, { type: 'demo.reset' });
@@ -147,7 +151,7 @@ export class DemoController {
   }
   @Post('incident') @HttpCode(200) @Route('Cause a problem to see how the yard reacts', 'manager', { body: IncidentBody, command: true })
   incident(@CurrentUser() user: UserDto, @ZodBody(IncidentBody) body: z.infer<typeof IncidentBody>, @IdempotencyKey() key: string | null) {
-    return this.commands.run({ user, key, action: `demo.${body.kind}`, target: body.siteId, siteId: body.siteId }, (tx) => this.demo.incident(tx, body));
+    return this.commands.run({ user, key, action: `demo.${body.kind}`, target: body.siteId, siteId: body.siteId }, (tx) => this.demo.incident(tx, body, user.email));
   }
   @Post('reset') @HttpCode(200) @Route('Restore the original demo data', 'manager')
   reset(@CurrentUser() user: UserDto) {

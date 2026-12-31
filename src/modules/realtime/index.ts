@@ -9,6 +9,7 @@ import { EventBus, UnitOfWork } from '../../platform/events.js';
 import { canSee } from '../../platform/http.js';
 import { Positions } from '../../platform/positions.js';
 import { AlertsModule, AlertsService } from '../alerts/index.js';
+import { ControlModule, ControlService } from '../control/index.js';
 import { DeviceModule, DeviceService } from '../device/index.js';
 import { FleetModule, FleetService } from '../fleet/index.js';
 import { ACCESS_COOKIE, IdentityService } from '../identity/index.js';
@@ -45,7 +46,7 @@ export class RealtimeService implements OnApplicationShutdown {
     @Inject(SitesService) private readonly sites: SitesService, @Inject(FleetService) private readonly fleet: FleetService, @Inject(YardService) private readonly yard: YardService,
     @Inject(ShipmentsService) private readonly shipments: ShipmentsService, @Inject(InventoryService) private readonly inventory: InventoryService,
     @Inject(AlertsService) private readonly alerts: AlertsService, @Inject(InsightsService) private readonly insights: InsightsService,
-    @Inject(StorageService) private readonly storage: StorageService, @Inject(ReceivingService) private readonly receiving: ReceivingService, @Inject(EventBus) bus: EventBus,
+    @Inject(StorageService) private readonly storage: StorageService, @Inject(ReceivingService) private readonly receiving: ReceivingService, @Inject(ControlService) private readonly control: ControlService, @Inject(EventBus) bus: EventBus,
   ) {
     bus.on('entity.changed.v1', 'realtime.broadcast', async ({ entity, data }) => this.upsert(entity, data), { memory: true });
     this.insights.signals.on('kpi', (kpi) => this.upsert('kpi', kpi));
@@ -132,13 +133,13 @@ export class RealtimeService implements OnApplicationShutdown {
   async snapshot(user: UserDto): Promise<Snapshot> {
     const shipment = (await this.shipments.open()).filter((s) => this.shipments.visible(user, s));
     const see = <T extends { siteId: string | null }>(rows: T[]) => rows.filter((r) => canSee(user, r.siteId));
-    const [sites, dock, visit, truck, forklift, task, pallet, stock, alert, kpi, receipt, aisle] = await Promise.all([
+    const [sites, dock, visit, truck, forklift, task, pallet, stock, alert, kpi, receipt, aisle, count] = await Promise.all([
       this.sites.list(), this.yard.docks(), this.yard.openVisits(), this.fleet.trucks(), this.fleet.forklifts(), this.fleet.openTasks(),
-      this.inventory.visible(shipment.map((s) => s.id)), this.inventory.stock(), this.alerts.active(), this.insights.kpis(), this.receiving.open(), this.storage.aisles(),
+      this.inventory.visible(shipment.map((s) => s.id)), this.inventory.stock(), this.alerts.active(), this.insights.kpis(), this.receiving.open(), this.storage.aisles(), this.control.open(),
     ]);
     const entities = {
       dock: see(dock), visit: see(visit), truck: see(truck), forklift: see(forklift), task: see(task), shipment,
-      pallet: pallet.filter((p) => canSee(user, p.siteId) || shipment.some((s) => s.id === p.shipmentId)), stock: see(stock), alert: see(alert), kpi: see(kpi), receipt: see(receipt), aisle: see(aisle),
+      pallet: pallet.filter((p) => canSee(user, p.siteId) || shipment.some((s) => s.id === p.shipmentId)), stock: see(stock), alert: see(alert), kpi: see(kpi), receipt: see(receipt), aisle: see(aisle), count: see(count),
     };
     const vehicles = new Set([...entities.truck, ...entities.forklift].map((v) => v.id));
     return {
@@ -175,7 +176,7 @@ export class RealtimeService implements OnApplicationShutdown {
 }
 
 @Module({
-  imports: [AlertsModule, DeviceModule, FleetModule, InsightsModule, InventoryModule, ReceivingModule, ShipmentsModule, SitesModule, StorageModule, YardModule],
+  imports: [AlertsModule, ControlModule, DeviceModule, FleetModule, InsightsModule, InventoryModule, ReceivingModule, ShipmentsModule, SitesModule, StorageModule, YardModule],
   providers: [RealtimeService], exports: [RealtimeService],
 })
 export class RealtimeModule {}

@@ -11,6 +11,7 @@ import type { Config } from './config.js';
 import { DemoController, DemoService } from './demo.js';
 import { HealthController } from './health.js';
 import { AlertsModule } from './modules/alerts/index.js';
+import { ControlModule } from './modules/control/index.js';
 import { DeviceModule } from './modules/device/index.js';
 import { FleetModule } from './modules/fleet/index.js';
 import { IdentityModule } from './modules/identity/index.js';
@@ -32,7 +33,7 @@ class AppModule {
   static forRoot(config: Config, database: Database) {
     return {
       module: AppModule,
-      imports: [PlatformModule.forRoot(config, database), IdentityModule, SitesModule, StorageModule, InventoryModule, ReceivingModule, ShipmentsModule, YardModule, FleetModule, DeviceModule, AlertsModule, InsightsModule, RealtimeModule],
+      imports: [PlatformModule.forRoot(config, database), IdentityModule, SitesModule, StorageModule, InventoryModule, ReceivingModule, ControlModule, ShipmentsModule, YardModule, FleetModule, DeviceModule, AlertsModule, InsightsModule, RealtimeModule],
       controllers: [HealthController, ...(config.demo ? [DemoController] : [])],
       providers: [DemoService],
     };

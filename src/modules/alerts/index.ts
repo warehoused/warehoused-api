@@ -50,6 +50,15 @@ export class AlertsService {
     bus.on('receipt.issues.v1', 'alerts.receipt', (p, tx) => this.toggle(tx, `receipt:${p.receiptId}`, p.open > 0, {
       siteId: p.siteId, kind: 'receipt_issue', severity: 'warning', title: `Delivery ${p.receiptId} does not match`, detail: p.detail, entity: { type: 'receipt', id: p.receiptId },
     }));
+    bus.on('count.review.v1', 'alerts.count', (p, tx) => this.toggle(tx, `count:${p.countId}`, p.open, {
+      siteId: p.siteId, kind: 'count_review', severity: 'warning', title: `${p.countId} needs a decision`, detail: p.detail, entity: { type: 'count', id: p.countId },
+    }));
+    bus.on('holds.changed.v1', 'alerts.expired', (p, tx) => this.toggle(tx, `expired:${p.siteId}`, p.expired > 0, {
+      siteId: p.siteId, kind: 'stock_expired', severity: 'warning', title: 'Expired stock was blocked', detail: `${p.expired} ${p.expired === 1 ? 'pallet goes' : 'pallets go'} to quarantine and must be written off`, entity: { type: 'site', id: p.siteId },
+    }));
+    bus.on('face.low.v1', 'alerts.face', (p, tx) => this.toggle(tx, `face:${p.siteId}:${p.skuId}`, p.low, {
+      siteId: p.siteId, kind: 'face_low', severity: 'warning', title: `Pick face for ${p.sku} is nearly empty`, detail: 'There is no full pallet left to refill it with', entity: { type: 'site', id: p.siteId },
+    }));
     bus.on('shipment.delivered.v1', 'alerts.delivered', ({ shipmentId }, tx) => this.toggle(tx, `late:${shipmentId}`, false));
   }
 

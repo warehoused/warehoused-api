@@ -35,7 +35,7 @@ describe('the racks', () => {
     await consistent();
   });
   it('ranks positions by area, weight, distance and speed', () => {
-    const aisle = (letter: string, over: Partial<AisleDto> = {}): AisleDto => ({ id: `WH-02-${letter}`, siteId: 'WH-02', letter, area: 'dry', speed: 'medium', levels: 5, status: 'open', version: 1, ...over });
+    const aisle = (letter: string, over: Partial<AisleDto> = {}): AisleDto => ({ id: `WH-02-${letter}`, siteId: 'WH-02', letter, area: 'dry', speed: 'medium', levels: 5, status: 'open', picks: false, version: 1, ...over });
     const goods = { skuId: 'X', area: 'dry' as const, speed: 'fast' as const, weightKg: 750 };
     const free = ['WH-02-A01-1', 'WH-02-A01-4', 'WH-02-B01-1', 'WH-02-C01-1', 'WH-02-D01-1'];
     const best = rankPlaces(free, [aisle('A', { speed: 'fast' }), aisle('B'), aisle('C', { area: 'frozen' }), aisle('D', { status: 'closed' })], goods, -25, new Map());
@@ -124,7 +124,7 @@ describe('putaway by hand', () => {
 });
 
 describe('aisle configuration', () => {
-  const body = (a: AisleDto, over = {}) => ({ area: a.area, speed: a.speed, levels: a.levels, status: a.status, expectedVersion: a.version, ...over });
+  const body = (a: AisleDto, over = {}) => ({ area: a.area, speed: a.speed, levels: a.levels, status: a.status, picks: a.picks, expectedVersion: a.version, ...over });
   const aisle = async (id: string) => (await get<AisleDto[]>('aisles')).find((a) => a.id === id)!;
   it('protects the stock in an aisle', async () => {
     const a = await aisle('WH-03-E');
@@ -155,7 +155,7 @@ describe('access', () => {
   it('keeps operators out of configuration, viewers out of decisions, and everyone out of other sites', async () => {
     const viewer = await h.login('viewer'), a = (await get<AisleDto[]>('aisles'))[0]!, allowed = (await get<{ sites: string[] }>('auth/me', operator)).sites;
     const other = ['WH-01', 'WH-02', 'WH-03', 'WH-04', 'WH-05'].find((s) => !allowed.includes(s))!;
-    expect((await send('PUT', `aisles/${a.id}`, { area: a.area, speed: a.speed, levels: a.levels, status: a.status, expectedVersion: a.version }, operator)).status).toBe(403);
+    expect((await send('PUT', `aisles/${a.id}`, { area: a.area, speed: a.speed, levels: a.levels, status: a.status, picks: a.picks, expectedVersion: a.version }, operator)).status).toBe(403);
     const p = (await get<PalletDto[]>('pallets?siteId=WH-02&q=Glove'))[0]!;
     expect((await send('POST', `pallets/${p.id}/putaway`, { placeId: 'WH-02-A01-1', expectedVersion: p.version }, viewer)).status).toBe(403);
     for (const path of [`sites/${other}/interior`, `movements?siteId=${other}`, `receipts?siteId=${other}`]) expect((await h.request('GET', `/api/v1/${path}`, { cookie: operator })).status).toBe(403);
@@ -165,6 +165,6 @@ describe('access', () => {
 
 it('adds up: opening stock plus movements is what is on hand', async () => {
   const lines = await get<StockLineDto[]>('inventory');
-  const held = await rows<{ site_id: string; sku_id: string; n: number; u: number }>(sql`select site_id, sku_id, count(*)::int as n, sum(units)::int as u from inventory.pallets where status in ('received','stored','reserved','ready','staged','moving') group by 1, 2`);
+  const held = await rows<{ site_id: string; sku_id: string; n: number; u: number }>(sql`select site_id, sku_id, count(*)::int as n, sum(units)::int as u from inventory.pallets where status in ('received','stored','reserved','ready','staged','moving','picking') and sku_id <> 'MIX' group by 1, 2`);
   for (const x of held) expect(lines.find((l) => l.siteId === x.site_id && l.skuId === x.sku_id)).toMatchObject({ pallets: x.n, units: x.u });
 });

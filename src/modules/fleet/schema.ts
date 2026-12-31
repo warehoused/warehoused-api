@@ -44,6 +44,7 @@ export const tasks = fleetSchema.table('tasks', {
   to: jsonb('to').$type<Spot>(),
   look: text('look').notNull(),
   units: integer('units').notNull().default(0),
+  stops: jsonb('stops').$type<TaskDto['stops']>(),
   priority: integer('priority').notNull().default(0),
   version: integer('version').notNull().default(1),
 }, (t) => [index('tasks_open').on(t.siteId, t.status), uniqueIndex('tasks_one_per_forklift').on(t.forkliftId).where(sql`${t.status} = 'assigned'`)]);

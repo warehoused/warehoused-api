@@ -1,5 +1,5 @@
 import { sql } from 'drizzle-orm';
-import { index, integer, pgSchema, text, uniqueIndex } from 'drizzle-orm/pg-core';
+import { boolean, index, integer, pgSchema, text, uniqueIndex } from 'drizzle-orm/pg-core';
 import type { AisleDto, PlaceDto } from '@warehoused/contracts';
 import { isoTime } from '../../platform/schema.js';
 
@@ -12,6 +12,7 @@ export const aisles = storageSchema.table('aisles', {
   speed: text('speed').$type<AisleDto['speed']>().notNull(),
   levels: integer('levels').notNull(),
   status: text('status').$type<AisleDto['status']>().notNull().default('open'),
+  picks: boolean('picks').notNull().default(false),
   version: integer('version').notNull().default(1),
 });
 /** One row per position. A position holds one pallet, so taking it is a single guarded update. */
@@ -25,6 +26,10 @@ export const places = storageSchema.table('places', {
   palletId: text('pallet_id'),
   skuId: text('sku_id'),
   since: isoTime('since'),
+  /** Copied from the pallet, so a whole building can be drawn from this table alone. */
+  expiresAt: isoTime('expires_at'),
+  countedAt: isoTime('counted_at'),
+  face: text('face'),
   version: integer('version').notNull().default(1),
 }, (t) => [
   index('places_free').on(t.siteId, t.kind, t.status), index('places_pallet').on(t.palletId),

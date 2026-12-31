@@ -22,7 +22,7 @@ import { suggestForklifts } from './suggest.js';
 
 const MAX_PER_DOCK = 2;
 /** Which equipment does which work. */
-const WORKER: Record<TaskKind, EquipmentKind> = { unload: 'forklift', load: 'forklift', move: 'forklift', putaway: 'reach', pick: 'reach', quarantine: 'reach', check: 'checker' };
+const WORKER: Record<TaskKind, EquipmentKind> = { unload: 'forklift', load: 'forklift', move: 'forklift', putaway: 'reach', pick: 'reach', quarantine: 'reach', replenish: 'reach', check: 'checker', case: 'picker', count: 'picker' };
 type Task = typeof tasks.$inferSelect;
 const aisleOf = (spot: Spot | null) => { const p = spot?.type === 'place' ? parsePlace(spot.placeId) : null; return p?.kind === 'rack' ? p.aisle : null; };
 /** Aisles take one vehicle at a time, so a second one may queue and a third does other work. */
@@ -44,6 +44,7 @@ export class FleetService {
     });
     devices.handle('pallet.scanned', (e, tx) => this.completeTask(tx, e.taskId, e.forkliftId));
     devices.handle('pallet.checked', (e, tx) => this.completeTask(tx, e.taskId, e.forkliftId, { check: { units: e.units, damaged: e.damaged } }));
+    devices.handle('pallet.counted', (e, tx) => this.completeTask(tx, e.taskId, e.forkliftId, { count: e.units }));
     devices.handle('pallet.missing', (e, tx) => this.completeTask(tx, e.taskId, e.forkliftId, { missing: true }));
     devices.handle('forklift.charging', async (e, tx) => {
       const f = await this.forklift(tx, e.forkliftId);
@@ -81,6 +82,7 @@ export class FleetService {
       await changed(tx, 'task', row);
       await this.schedule(tx, task.siteId);
     });
+    bus.on('work.ready.v1', 'fleet.ready', ({ siteId }, tx) => this.schedule(tx, siteId));
     bus.on('shipment.hold_changed.v1', 'fleet.hold', async ({ shipmentId, held }, tx) => {
       const rows = await tx.update(tasks).set({ held }).where(and(eq(tasks.shipmentId, shipmentId), eq(tasks.status, 'pending'))).returning();
       if (!held && rows[0]) await this.schedule(tx, rows[0].siteId);
@@ -130,17 +132,21 @@ export class FleetService {
   /** Decides where a pallet goes, as late as possible. Null when there is no room right now. */
   private async destination(tx: Tx, task: Task, busy: ReadonlyMap<string, number>): Promise<Spot | null> {
     if (task.to) return task.to;
+    if (task.kind === 'count') return task.from;
     const pallet = await this.inventory.get(task.palletId, tx);
     const place = (placeId: string): Spot => ({ type: 'place', placeId });
     const keep = async (id: string | null) => (id ? place(await this.storage.reserve(tx, id, pallet)) : null);
     if (task.kind === 'unload') return keep(await this.storage.lane(tx, task.siteId, 'in', parseDockId(task.dockId!).index));
     if (task.kind === 'move') return keep(await this.storage.lane(tx, task.siteId, 'in', null));
     if (task.kind === 'quarantine') return keep(await this.storage.hold(tx, task.siteId));
-    if (task.kind === 'pick') {
+    if (task.kind === 'pick' || task.kind === 'case') {
       // Pallets of one shipment wait together.
-      const mates = task.shipmentId ? await tx.select({ to: tasks.to }).from(tasks).where(and(eq(tasks.shipmentId, task.shipmentId), eq(tasks.kind, 'pick'), sql`${tasks.to} is not null`)).limit(1) : [];
+      const mates = task.shipmentId ? await tx.select({ to: tasks.to }).from(tasks).where(and(eq(tasks.shipmentId, task.shipmentId), inArray(tasks.kind, ['pick', 'case']), sql`${tasks.to} is not null`)).limit(1) : [];
       const mate = mates[0]?.to?.type === 'place' ? parsePlace(mates[0].to.placeId) : null;
-      return keep(await this.storage.lane(tx, task.siteId, 'out', mate?.kind === 'lane' ? mate.dock : null));
+      const lane = await this.storage.lane(tx, task.siteId, 'out', mate?.kind === 'lane' ? mate.dock : null);
+      // The cases are promised last, when nothing else can stop the task from starting.
+      if (task.kind === 'case') { if (!lane || !(task.stops = await this.inventory.planCases(tx, pallet))) return null; }
+      return keep(lane);
     }
     // An operator may have chosen the position already.
     const chosen = await this.storage.reserved(tx, pallet.id, 'rack');
@@ -157,7 +163,7 @@ export class FleetService {
     const active = await tx.select().from(tasks).where(and(eq(tasks.siteId, siteId), eq(tasks.status, 'assigned')));
     const load = new Map<string, number>();
     for (const t of active) if (t.dockId) load.set(t.dockId, (load.get(t.dockId) ?? 0) + 1);
-    const busy = new Map<string, number>(), enter = (t: { from: Spot; to: Spot | null }) => { for (const a of new Set([aisleOf(t.from), aisleOf(t.to)])) if (a) busy.set(a, (busy.get(a) ?? 0) + 1); };
+    const busy = new Map<string, number>(), enter = (t: { from: Spot; to: Spot | null; stops: TaskDto['stops'] }) => { for (const a of new Set([aisleOf(t.from), aisleOf(t.to), ...(t.stops ?? []).map((s) => aisleOf({ type: 'place', placeId: s.placeId }))])) if (a) busy.set(a, (busy.get(a) ?? 0) + 1); };
     active.forEach(enter);
     const queue = (t: Task) => (t.dockId ? load.get(t.dockId) ?? 0 : busy.get(aisleOf(t.from) ?? aisleOf(t.to) ?? '') ?? 0);
 
@@ -165,11 +171,11 @@ export class FleetService {
       pending.splice(pending.indexOf(task), 1);
       const to = await this.destination(tx, task, busy);
       if (!to) return;
-      enter({ from: task.from, to });
+      enter({ from: task.from, to, stops: task.stops });
       free.splice(free.indexOf(forklift), 1);
       if (task.dockId) load.set(task.dockId, (load.get(task.dockId) ?? 0) + 1);
       if (task.kind === 'putaway' || task.kind === 'quarantine') await this.inventory.setMoving(tx, task.palletId);
-      const dto = await this.saveTask(tx, task.id, { status: 'assigned', forkliftId: forklift.id, to });
+      const dto = await this.saveTask(tx, task.id, { status: 'assigned', forkliftId: forklift.id, to, stops: task.stops });
       await this.saveForklift(tx, forklift.id, { status: 'working', taskId: task.id });
       await command(tx, { type: 'forklift.task', forkliftId: forklift.id, task: dto });
     };
@@ -198,11 +204,11 @@ export class FleetService {
     return p ? { x: p.x, z: p.z, battery: p.b ?? 100 } : undefined;
   };
 
-  private async completeTask(tx: Tx, taskId: string, forkliftId: string, result: { check?: { units: number; damaged: boolean }; missing?: true } = {}) {
+  private async completeTask(tx: Tx, taskId: string, forkliftId: string, result: { check?: { units: number; damaged: boolean }; count?: number; missing?: true } = {}) {
     const [task] = await tx.select().from(tasks).where(eq(tasks.id, taskId));
     if (!task) throw notFound('Task', taskId);
     if (task.status !== 'assigned' || task.forkliftId !== forkliftId) throw conflict(`${forkliftId} is not carrying out that task`);
-    if ((task.kind === 'check') !== !!result.check || (result.missing && task.kind !== 'unload')) throw conflict(`That report does not fit a ${task.kind} task`);
+    if ((task.kind === 'check') !== !!result.check || (task.kind === 'count') !== (result.count !== undefined) || (result.missing && task.kind !== 'unload')) throw conflict(`That report does not fit a ${task.kind} task`);
     const done = await this.saveTask(tx, taskId, { status: 'done' });
     const f = await this.forklift(tx, forkliftId);
     await this.saveForklift(tx, forkliftId, { taskId: null, movesToday: f.movesToday + 1, status: f.recallNext ? 'recalled' : 'idle', recallNext: false });
@@ -318,7 +324,7 @@ export async function seedFleet(tx: Tx, rand: () => number) {
     id: `${prefix}-${first + si * n + i}`, siteId: s.id, kind, model: model(i), operator: names[(si * n + i + first) % names.length]!, slot: i,
   })));
   await tx.insert(forklifts).values([
-    ...crew('forklift', 4, 10, 'FL', (i) => (i % 2 ? 'Volt E25' : 'Atlas 30E')), ...crew('reach', 4, 40, 'RT', () => 'Atlas Aisle 12'), ...crew('checker', 1, 70, 'CK', () => 'Goods-in clerk'),
+    ...crew('forklift', 4, 10, 'FL', (i) => (i % 2 ? 'Volt E25' : 'Atlas 30E')), ...crew('reach', 4, 40, 'RT', () => 'Atlas Aisle 12'), ...crew('checker', 1, 70, 'CK', () => 'Goods-in clerk'), ...crew('picker', 2, 80, 'PK', () => 'Volt OP10'),
   ]);
 }
 export { suggestForklifts } from './suggest.js';
