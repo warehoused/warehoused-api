@@ -25,10 +25,13 @@ export interface Tokens { access: string; refresh: string | null; user: UserDto 
 @Injectable()
 export class IdentityService {
   private readonly secret: Uint8Array;
+  private readonly lockout: boolean;
   private readonly dummyHash = hash(randomUUID());
 
   constructor(@Inject(DB) private readonly database: Database, @Inject(CONFIG) config: Config) {
     this.secret = new TextEncoder().encode(config.jwtSecret);
+    // Guessing a password that is on show gains nothing, but a lock would keep every other visitor out.
+    this.lockout = !config.demoPublic;
   }
 
   static hashPassword = (password: string) => hash(password);
@@ -40,7 +43,7 @@ export class IdentityService {
     const ok = await verify(user?.passwordHash ?? (await this.dummyHash), password);
     if (user?.lockedUntil && Date.parse(user.lockedUntil) > Date.now()) throw denied();
     if (!user || !ok) {
-      if (user) {
+      if (user && this.lockout) {
         const failures = user.failedLogins + 1;
         const lock = failures >= MAX_FAILURES ? new Date(Date.now() + Math.min(2 ** (failures - MAX_FAILURES), 15) * 60_000).toISOString() : null;
         await db.update(users).set({ failedLogins: failures, lockedUntil: lock }).where(eq(users.id, user.id));

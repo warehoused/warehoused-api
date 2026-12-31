@@ -5,6 +5,7 @@ import { z } from 'zod';
 import { AuditDto, CreateDeviceKeyBody, LoginBody, UserDto } from '@warehoused/contracts';
 import { CONFIG, type Config } from '../../config.js';
 import { Commands } from '../../platform/commands.js';
+import { DomainError } from '../../platform/errors.js';
 import { type AuthedRequest, CurrentUser, IdempotencyKey, Route, ZodBody } from '../../platform/http.js';
 import { ACCESS_COOKIE, REFRESH_COOKIE } from './access.guard.js';
 import { IdentityService, type Tokens } from './identity.service.js';
@@ -61,7 +62,12 @@ export class AuthController {
 @ApiTags('admin')
 @Controller('api/v1/admin')
 export class AdminController {
-  constructor(@Inject(IdentityService) private readonly identity: IdentityService, @Inject(Commands) private readonly commands: Commands) {}
+  constructor(@Inject(IdentityService) private readonly identity: IdentityService, @Inject(Commands) private readonly commands: Commands, @Inject(CONFIG) private readonly config: Config) {}
+
+  /** Anyone can be admin in a public demo, and a revoked key would stop the yard for good. */
+  private assertKeysOpen() {
+    if (this.config.demoPublic) throw new DomainError('forbidden', 'Device keys cannot be changed in the public demo');
+  }
 
   @Get('users') @Route('List users', 'admin', { returns: z.array(UserDto) })
   users() { return this.identity.listUsers(); }
@@ -78,12 +84,14 @@ export class AdminController {
   // No idempotency key here: its stored response would contain the secret.
   @Post('device-keys') @Route('Create a device key. The secret is shown once.', 'admin', { body: CreateDeviceKeyBody })
   create(@CurrentUser() user: UserDto, @ZodBody(CreateDeviceKeyBody) body: z.infer<typeof CreateDeviceKeyBody>) {
+    this.assertKeysOpen();
     return this.commands.run({ user, key: null, action: 'device_key.create', target: body.name, siteId: null, detail: { siteIds: body.siteIds } },
       (tx) => this.identity.createDeviceKey(tx, body.name, body.siteIds));
   }
 
   @Post('device-keys/:id/revoke') @HttpCode(204) @Route('Revoke a device key', 'admin', { command: true })
   async revoke(@CurrentUser() user: UserDto, @Param('id') id: string, @IdempotencyKey() key: string | null) {
+    this.assertKeysOpen();
     await this.commands.run({ user, key, action: 'device_key.revoke', target: id, siteId: null }, (tx) => this.identity.revokeDeviceKey(tx, id));
   }
 }

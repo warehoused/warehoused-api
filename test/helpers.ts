@@ -10,7 +10,7 @@ import type { DeviceEventInput, DeviceEventReply, Role, TaskDto } from '@warehou
 export const ORIGIN = 'http://localhost:5180';
 export const testConfig = (): Config => ({
   production: false, port: 0, host: '127.0.0.1', databaseUrl: null, dataDir: null,
-  jwtSecret: randomBytes(32).toString('hex'), webOrigins: [ORIGIN], demo: true, demoResetHours: 24, trustProxy: 1,
+  jwtSecret: randomBytes(32).toString('hex'), webOrigins: [ORIGIN], demo: true, demoResetHours: 24, demoPublic: false, trustProxy: 1,
 });
 
 /** With TEST_DATABASE_URL set, every harness gets its own PostgreSQL database. */
@@ -25,9 +25,9 @@ async function ownDatabase() {
   return { url: url.href, drop: () => run(`drop database ${name} with (force)`) };
 }
 
-export async function start() {
+export async function start(config: Partial<Config> = {}) {
   const own = await ownDatabase();
-  const { app, database, close: stop } = await createApp({ ...testConfig(), databaseUrl: own.url });
+  const { app, database, close: stop } = await createApp({ ...testConfig(), ...config, databaseUrl: own.url });
   const close = async () => { await stop(); await own.drop(); };
   await app.listen(0, '127.0.0.1');
   const base = `http://127.0.0.1:${(app.getHttpServer().address() as AddressInfo).port}`;

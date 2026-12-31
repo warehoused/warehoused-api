@@ -52,6 +52,7 @@ To split a module out: move its folder and schema, replace `InProcessBus` with a
 | `WEB_ORIGINS` | `http://localhost:5180` | Comma separated. Required in production |
 | `DEMO_MODE` | on, except in production | Seeds data and enables `/api/v1/demo` |
 | `DEMO_RESET_HOURS` | `0` | Restores the demo data this often. 0 never does |
+| `DEMO_PUBLIC_ACCOUNTS` | `false` | Shows the demo accounts and passwords to every visitor. Turns off account lockout and changes to device keys, so visitors cannot break the demo for each other |
 | `TRUST_PROXY` | `0` | Number of proxies in front of the API |
 | `DATA_DIR` | `.data` | |
 

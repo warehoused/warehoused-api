@@ -167,3 +167,33 @@ it('refuses to start in production without real secrets', () => {
   expect(() => loadConfig({ NODE_ENV: 'production', DATA_DIR: dir })).toThrow('JWT_SECRET');
   expect(() => loadConfig({ NODE_ENV: 'production', DATA_DIR: dir, JWT_SECRET: 'x'.repeat(40) })).toThrow('DATABASE_URL');
 });
+
+it('shows demo passwords only when asked to', async () => {
+  expect((await h.request('GET', '/api/v1/meta')).body).toEqual({ contractVersion: expect.any(String), demo: true });
+  const env = { JWT_SECRET: 'x'.repeat(32), DATABASE_URL: 'postgres://x', WEB_ORIGINS: 'https://x.example', NODE_ENV: 'production', DEMO_PUBLIC_ACCOUNTS: 'true' };
+  expect(loadConfig(env).demoPublic).toBe(false);
+  expect(loadConfig({ ...env, DEMO_MODE: 'true' }).demoPublic).toBe(true);
+});
+
+describe('a public demo', () => {
+  let open: Harness;
+  beforeAll(async () => { open = await start({ demoPublic: true }); });
+  afterAll(() => open.close());
+
+  it('shows the accounts, but never the device key', async () => {
+    const { body } = await open.request('GET', '/api/v1/meta');
+    expect(body.accounts.map((a: { role: string }) => a.role).sort()).toEqual(['admin', 'manager', 'operator', 'viewer']);
+    expect(body.resetHours).toBe(24);
+    expect(JSON.stringify(body)).not.toContain(open.credentials.deviceKey);
+    for (const { email, password } of body.accounts) expect((await open.request('POST', '/api/v1/auth/login', { body: { email, password } })).status).toBe(200);
+  });
+  it('cannot be locked or stopped by a visitor', async () => {
+    const { email } = open.credentials.users.find((u) => u.role === 'viewer')!;
+    for (let i = 0; i < 6; i++) await open.request('POST', '/api/v1/auth/login', { body: { email, password: 'wrong' } });
+    await open.login('viewer');
+    const cookie = await open.login('admin'), id = open.credentials.deviceKey.split('_')[1]!;
+    expect((await open.request('POST', `/api/v1/admin/device-keys/${id}/revoke`, { cookie })).status).toBe(403);
+    expect((await open.request('POST', '/api/v1/admin/device-keys', { cookie, body: { name: 'Mine', siteIds: null } })).status).toBe(403);
+    expect((await open.bootstrap()).trucks.length).toBeGreaterThan(0);
+  });
+});

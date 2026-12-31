@@ -1,4 +1,4 @@
-import { writeFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { Controller, HttpCode, Inject, Injectable, Logger, OnApplicationBootstrap, OnApplicationShutdown, Post } from '@nestjs/common';
 import { ApiTags } from '@nestjs/swagger';
@@ -65,6 +65,10 @@ export class DemoService implements OnApplicationBootstrap, OnApplicationShutdow
         await writeFile(file, JSON.stringify(this.credentials, null, 2), { mode: 0o600 });
         this.log.log(`Demo data created. Sign-in details are in ${file}`);
       }
+    }
+    if (this.config.demoPublic && !this.credentials && this.config.dataDir) {
+      this.credentials = await readFile(join(this.config.dataDir, 'demo-credentials.json'), 'utf8').then((text) => JSON.parse(text) as DemoCredentials, () => null);
+      if (!this.credentials) this.log.warn('The demo accounts cannot be shown, because demo-credentials.json is missing');
     }
     // Demo data from before positions existed cannot be placed in racks, so it is made anew. Accounts stay.
     const placed = await this.database.db.execute(sql`select 1 from storage.places limit 1`) as unknown as { rows: unknown[] };

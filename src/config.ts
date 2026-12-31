@@ -14,6 +14,8 @@ export interface Config {
   demo: boolean;
   /** Restores the demo data after this many hours. 0 never does. */
   demoResetHours: number;
+  /** Shows the demo accounts and their passwords to every visitor. */
+  demoPublic: boolean;
   /** Number of reverse proxies in front of the API whose forwarded address is trusted. */
   trustProxy: number;
 }
@@ -37,6 +39,7 @@ export function loadConfig(env = process.env): Config {
   }
   const demoResetHours = Number(env.DEMO_RESET_HOURS || 0);
   if (!(demoResetHours >= 0)) throw new Error('DEMO_RESET_HOURS must be a number of hours, or 0');
+  const demo = env.DEMO_MODE ? env.DEMO_MODE === 'true' : !production;
   return {
     production,
     port: Number(env.PORT ?? 4000),
@@ -45,7 +48,8 @@ export function loadConfig(env = process.env): Config {
     dataDir,
     jwtSecret,
     webOrigins: (env.WEB_ORIGINS ?? 'http://localhost:5180,http://127.0.0.1:5180').split(',').map((s) => s.trim()),
-    demo: env.DEMO_MODE ? env.DEMO_MODE === 'true' : !production,
+    demo,
+    demoPublic: demo && env.DEMO_PUBLIC_ACCOUNTS === 'true',
     demoResetHours,
     trustProxy: Number(env.TRUST_PROXY ?? 0),
   };
