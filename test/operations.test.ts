@@ -2,7 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { sql } from 'drizzle-orm';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { AlertDto, KpiDto, PalletDto, ShipmentDto, StockLineDto, VisitDto } from '@warehoused/contracts';
-import { emit, EventBus } from '../src/platform/events.js';
+import { DemoService } from '../src/demo.js';
+import { emit, EventBus, pruneEvents } from '../src/platform/events.js';
 import { start, type Harness } from './helpers.js';
 
 let h: Harness, manager: string, operator: string;
@@ -182,6 +183,19 @@ describe('events', () => {
     await bus.drain();
     expect([attempts, calls]).toEqual([2, 1]);
   });
+
+  it('clears old delivered events, but never waiting or failed ones', async () => {
+    const { db } = h.database;
+    const read = async () => (await db.execute(sql`select id::int, done, error from platform.outbox order by id`) as unknown as { rows: { id: number; done: boolean; error: string | null }[] }).rows;
+    const before = await read(), failed = before[0]!.id, waiting = before[before.length - 5]!.id;
+    await db.execute(sql`update platform.outbox set error = 'kept' where id = ${failed}`);
+    await db.execute(sql`update platform.outbox set done = false where id = ${waiting}`);
+    await pruneEvents(db, 0);
+    expect((await read()).map((r) => r.id)).toEqual([failed, ...before.map((r) => r.id).filter((id) => id >= waiting)]);
+    await db.execute(sql`update platform.outbox set done = true, error = null`);
+    await pruneEvents(db, 2);
+    expect(await read()).toHaveLength(2);
+  });
 });
 
 it('reset restores the yard but keeps accounts and the audit log', async () => {
@@ -191,4 +205,15 @@ it('reset restores the yard but keeps accounts and the audit log', async () => {
   expect(state.shipments).toHaveLength(0);
   const audit = (await h.request('GET', '/api/v1/admin/audit', { cookie: await h.login('admin') })).body as unknown[];
   expect(audit.length).toBeGreaterThan(3);
+});
+
+it('a hosted demo restores itself on schedule, even while paused', async () => {
+  await send('demo/speed', { paused: true }, manager);
+  const demo = h.app.get(DemoService), trucks = async () => (await h.bootstrap()).shipments.length;
+  await h.device({ type: 'order.received', truckId: 'TRK-2101', carrier: 'Test', customer: 'C', originSiteId: 'WH-01', destSiteId: null, origin: 'WH-01', destination: 'York', pallets: 1, dueAt: new Date(Date.now() + 36e5).toISOString() });
+  await demo.upkeep(Date.now() + 23 * 36e5);
+  expect(await trucks()).toBe(1);
+  await demo.upkeep(Date.now() + 25 * 36e5);
+  expect(await trucks()).toBe(0);
+  expect((await h.bootstrap()).paused).toBe(false);
 });

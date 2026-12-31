@@ -1,7 +1,7 @@
 import { EventEmitter } from 'node:events';
 import { Controller, Get, HttpCode, Inject, Injectable, Logger, Module, OnApplicationBootstrap, OnApplicationShutdown, Post, Query, Req } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
-import { asc, eq, gt, sql } from 'drizzle-orm';
+import { asc, eq, gt, lte, sql } from 'drizzle-orm';
 import type { z } from 'zod';
 import {
   CONTRACT_VERSION, DeviceBootstrap, DeviceEventBatch, DeviceEventReply, TelemetryBatch, type DeviceCommand, type DeviceEvent, type Position, type Route as RouteLine,
@@ -81,7 +81,13 @@ export class DeviceService implements OnApplicationBootstrap, OnApplicationShutd
     await emit(tx, 'device.command.v1', { type: 'demo.speed', speed, paused });
     this.signals.emit('status');
   }
+  /** Devices ask for recent commands only, or start again from the bootstrap. */
+  async prune(tx: Tx, keep = 5_000) {
+    await tx.delete(commands).where(lte(commands.id, sql`(select max(id) from ${commands}) - ${keep}`));
+  }
   async resetState(tx: Tx, clock: string) {
+    // Those events happened in a yard that no longer exists.
+    await tx.delete(receipts);
     this.clock.set(clock);
     this.positions.clear();
     this.low.clear();

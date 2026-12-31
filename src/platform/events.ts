@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { Inject, Injectable, Logger } from '@nestjs/common';
-import { asc, eq, inArray } from 'drizzle-orm';
+import { and, asc, eq, inArray, isNull, lte, sql } from 'drizzle-orm';
 import { entitySchemas, type DeviceCommandBody, type EntityMap, type EntityType, type ShipmentDto, type StockLineDto, type TaskDto, type VisitDto } from '@warehoused/contracts';
 import { DB, type Database, type Tx } from './db.js';
 import { outbox, processed } from './schema.js';
@@ -53,6 +53,14 @@ export async function changed<K extends EntityType>(tx: Tx, entity: K, row: unkn
   return data;
 }
 export const command = (tx: Tx, body: DeviceCommandBody) => emit(tx, 'device.command.v1', body);
+
+/** Deletes delivered events except the newest ones. Waiting and failed events always stay. */
+export async function pruneEvents(tx: Tx, keep = 20_000) {
+  const [row] = await tx.select({ last: sql<number>`least(max(${outbox.id}) - ${keep}, min(${outbox.id}) filter (where not ${outbox.done}) - 1)::int` }).from(outbox);
+  if (!row?.last || row.last < 1) return;
+  await tx.delete(processed).where(lte(processed.eventId, row.last));
+  await tx.delete(outbox).where(and(lte(outbox.id, row.last), eq(outbox.done, true), isNull(outbox.error)));
+}
 
 @Injectable()
 export class InProcessBus extends EventBus {

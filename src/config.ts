@@ -12,6 +12,8 @@ export interface Config {
   jwtSecret: string;
   webOrigins: string[];
   demo: boolean;
+  /** Restores the demo data after this many hours. 0 never does. */
+  demoResetHours: number;
   /** Number of reverse proxies in front of the API whose forwarded address is trusted. */
   trustProxy: number;
 }
@@ -33,6 +35,8 @@ export function loadConfig(env = process.env): Config {
     if (!existsSync(file)) writeFileSync(file, randomBytes(48).toString('base64url'), { mode: 0o600 });
     jwtSecret = readFileSync(file, 'utf8').trim();
   }
+  const demoResetHours = Number(env.DEMO_RESET_HOURS || 0);
+  if (!(demoResetHours >= 0)) throw new Error('DEMO_RESET_HOURS must be a number of hours, or 0');
   return {
     production,
     port: Number(env.PORT ?? 4000),
@@ -42,6 +46,7 @@ export function loadConfig(env = process.env): Config {
     jwtSecret,
     webOrigins: (env.WEB_ORIGINS ?? 'http://localhost:5180,http://127.0.0.1:5180').split(',').map((s) => s.trim()),
     demo: env.DEMO_MODE ? env.DEMO_MODE === 'true' : !production,
+    demoResetHours,
     trustProxy: Number(env.TRUST_PROXY ?? 0),
   };
 }

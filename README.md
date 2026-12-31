@@ -51,6 +51,7 @@ To split a module out: move its folder and schema, replace `InProcessBus` with a
 | `JWT_SECRET` | generated in `DATA_DIR` | Required in production, 32+ characters |
 | `WEB_ORIGINS` | `http://localhost:5180` | Comma separated. Required in production |
 | `DEMO_MODE` | on, except in production | Seeds data and enables `/api/v1/demo` |
+| `DEMO_RESET_HOURS` | `0` | Restores the demo data this often. 0 never does |
 | `TRUST_PROXY` | `0` | Number of proxies in front of the API |
 | `DATA_DIR` | `.data` | |
 

@@ -10,7 +10,7 @@ import type { DeviceEventInput, DeviceEventReply, Role, TaskDto } from '@warehou
 export const ORIGIN = 'http://localhost:5180';
 export const testConfig = (): Config => ({
   production: false, port: 0, host: '127.0.0.1', databaseUrl: null, dataDir: null,
-  jwtSecret: randomBytes(32).toString('hex'), webOrigins: [ORIGIN], demo: true, trustProxy: 1,
+  jwtSecret: randomBytes(32).toString('hex'), webOrigins: [ORIGIN], demo: true, demoResetHours: 24, trustProxy: 1,
 });
 
 /** With TEST_DATABASE_URL set, every harness gets its own PostgreSQL database. */

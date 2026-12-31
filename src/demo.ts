@@ -20,7 +20,7 @@ import { Clock } from './platform/clock.js';
 import { Commands } from './platform/commands.js';
 import { DB, type Database, type Tx } from './platform/db.js';
 import { DomainError } from './platform/errors.js';
-import { command, UnitOfWork } from './platform/events.js';
+import { command, pruneEvents, UnitOfWork } from './platform/events.js';
 import { CurrentUser, IdempotencyKey, Route, ZodBody } from './platform/http.js';
 
 /** Small seeded generator, so every reset produces the same yard. */
@@ -33,6 +33,8 @@ function random(seed: number) {
   };
 }
 
+const PRUNE_MS = 10 * 60_000;
+
 /** Fills an empty database with the demo network and drives time-based rules. */
 @Injectable()
 export class DemoService implements OnApplicationBootstrap, OnApplicationShutdown {
@@ -40,6 +42,8 @@ export class DemoService implements OnApplicationBootstrap, OnApplicationShutdow
   private timer?: NodeJS.Timeout;
   private ticking = false;
   private lastTick = 0;
+  private lastPrune = 0;
+  private lastReset = Date.now();
   private readonly log = new Logger('Demo');
 
   constructor(
@@ -68,10 +72,24 @@ export class DemoService implements OnApplicationBootstrap, OnApplicationShutdow
       await this.uow.run((tx) => this.reset(tx));
       this.log.log('Demo stock was rebuilt for this version. Accounts and passwords are unchanged');
     }
-    this.timer = setInterval(() => void this.tick().catch((err) => this.log.error(err)), 2000);
+    this.timer = setInterval(() => void this.upkeep(Date.now()).then(() => this.tick()).catch((err) => this.log.error(err)), 2000);
     this.timer.unref();
   }
   onApplicationShutdown() { clearInterval(this.timer); }
+
+  /** Housekeeping by the wall clock, so it also runs while the yard is paused. */
+  async upkeep(now: number) {
+    const hours = this.config.demoResetHours;
+    if (this.config.demo && hours && now - this.lastReset >= hours * 36e5) {
+      this.lastReset = now;
+      await this.uow.run((tx) => this.reset(tx));
+      this.log.log(`Demo data restored, as every ${hours} hours`);
+    }
+    if (now - this.lastPrune >= PRUNE_MS) {
+      this.lastPrune = now;
+      await this.uow.run(async (tx) => { await pruneEvents(tx); await this.device.prune(tx); });
+    }
+  }
 
   async tick() {
     if (this.ticking || this.clock.ms() === this.lastTick) return;
