@@ -62,4 +62,4 @@ To split a module out: move its folder and schema, replace `InProcessBus` with a
 
 ## Upgrading from 0.1
 
-Migrations run at start. In demo mode, data from before 0.4 has no pallet jacks, so it is rebuilt once. Accounts, passwords and the audit log stay. Clients and devices must move to contracts 0.4 at the same time.
+Migrations run at start. In demo mode, data from before 0.5 describes the old buildings, so it is rebuilt once. Accounts, passwords and the audit log stay. Clients and devices must move to contracts 0.5 at the same time.

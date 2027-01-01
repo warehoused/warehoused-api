@@ -365,7 +365,7 @@ export async function seedFleet(tx: Tx, rand: () => number) {
     for (const h of halls) {
       const [triples, jacks] = SELECTORS[h.area];
       for (let i = 0; i < triples + jacks; i++) hire(siteId, h.code, i < triples ? 'triple' : 'jack', i);
-      for (const kind of ['reach', 'dock'] as const) for (let i = 0; i < 2; i++) hire(siteId, h.code, kind, i);
+      for (const [kind, n] of [['reach', 3], ['dock', 3]] as const) for (let i = 0; i < n; i++) hire(siteId, h.code, kind, i);
       for (const kind of ['checker', 'picker', 'packer'] as const) hire(siteId, h.code, kind, 0);
     }
     hire(siteId, halls[Math.floor(halls.length / 2)]!.code, 'supervisor', 0);

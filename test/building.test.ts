@@ -25,10 +25,10 @@ it('starts with the full-size warehouse, stored in the database', async () => {
 });
 it('has a team in every hall, with people kept apart from their equipment', async () => {
   const people = await get<PersonDto[]>('people'), fleet = await get<ForkliftDto[]>('forklifts'), count = (role: string, hall: string) => people.filter((p) => p.role === role && p.hall === hall).length;
-  expect(people).toHaveLength(34);
-  expect(new Set(people.map((p) => p.name)).size).toBe(34);
+  expect(people).toHaveLength(40);
+  expect(new Set(people.map((p) => p.name)).size).toBe(40);
   expect(['D', 'C', 'F'].map((c) => count('selector', c))).toEqual([5, 4, 3]);
-  for (const c of ['D', 'C', 'F']) expect(['forklift_driver', 'dock_worker', 'receiver', 'counter', 'packer'].map((r) => count(r, c))).toEqual([2, 2, 1, 1, 1]);
+  for (const c of ['D', 'C', 'F']) expect(['forklift_driver', 'dock_worker', 'receiver', 'counter', 'packer'].map((r) => count(r, c))).toEqual([3, 3, 1, 1, 1]);
   for (const f of fleet) expect(people.some((p) => p.name === f.operator)).toBe(true);
 });
 it('sends one selector for the mixed pallets of an order, and the truck once all are wrapped', async () => {
