@@ -1,6 +1,6 @@
 {
   "name": "@warehoused/api",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "private": true,
   "description": "Warehoused API: modular monolith with REST, WebSocket and device API",
   "type": "module",
@@ -27,7 +27,7 @@
     "@nestjs/platform-fastify": "^12.7.6",
     "@nestjs/swagger": "^12.2.0",
     "@node-rs/argon2": "^2.2.2",
-    "@warehoused/contracts": "https://github.com/warehoused/warehoused-contracts/releases/download/v0.4.0/contracts.tgz",
+    "@warehoused/contracts": "https://github.com/warehoused/warehoused-contracts/releases/download/v0.5.0/contracts.tgz",
     "drizzle-orm": "^0.45.4",
     "fastify": "^5.12.10",
     "jose": "^6.3.1",

@@ -39,8 +39,8 @@ importers:
         specifier: ^2.2.2
         version: 2.2.2
       '@warehoused/contracts':
-        specifier: https://github.com/warehoused/warehoused-contracts/releases/download/v0.4.0/contracts.tgz
-        version: https://github.com/warehoused/warehoused-contracts/releases/download/v0.4.0/contracts.tgz
+        specifier: https://github.com/warehoused/warehoused-contracts/releases/download/v0.5.0/contracts.tgz
+        version: https://github.com/warehoused/warehoused-contracts/releases/download/v0.5.0/contracts.tgz
       drizzle-orm:
         specifier: ^0.45.4
         version: 0.45.4(@electric-sql/pglite@0.6.4)(@types/pg@8.23.1)(pg@8.23.1)
@@ -1089,9 +1089,9 @@ packages:
   '@vitest/spy@5.1.2':
     resolution: {integrity: sha512-PQl0/3+p9GaY71+MHywN6oyHfLhVDD5kcbm7oNRldA2F0ExMU3S8RQdnpteJ9gFAdK5P6KCgE6LqCpUgy57KzA==}
 
-  '@warehoused/contracts@https://github.com/warehoused/warehoused-contracts/releases/download/v0.4.0/contracts.tgz':
-    resolution: {tarball: https://github.com/warehoused/warehoused-contracts/releases/download/v0.4.0/contracts.tgz}
-    version: 0.4.0
+  '@warehoused/contracts@https://github.com/warehoused/warehoused-contracts/releases/download/v0.5.0/contracts.tgz':
+    resolution: {tarball: https://github.com/warehoused/warehoused-contracts/releases/download/v0.5.0/contracts.tgz}
+    version: 0.5.0
 
   abstract-logging@2.0.1:
     resolution: {integrity: sha512-2BjRTZxTPvheOvGbBslFSYOUkr+SjPtOnrLP33f+VIWLzezQpZcqVg7ja3L4dBXmzzgwT+a029jRx5PCi3JuiA==}
@@ -2798,7 +2798,7 @@ snapshots:
 
   '@vitest/spy@5.1.2': {}
 
-  '@warehoused/contracts@https://github.com/warehoused/warehoused-contracts/releases/download/v0.4.0/contracts.tgz':
+  '@warehoused/contracts@https://github.com/warehoused/warehoused-contracts/releases/download/v0.5.0/contracts.tgz':
     dependencies:
       zod: 4.6.7
 
