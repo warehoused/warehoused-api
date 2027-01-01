@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import type { SiteLayout } from '@warehoused/contracts';
 
 export interface Config {
   production: boolean;
@@ -12,6 +13,8 @@ export interface Config {
   jwtSecret: string;
   webOrigins: string[];
   demo: boolean;
+  /** Buildings the demo data is made for. The default ones if left out. */
+  layouts?: readonly SiteLayout[];
   /** Restores the demo data after this many hours. 0 never does. */
   demoResetHours: number;
   /** Shows the demo accounts and their passwords to every visitor. */

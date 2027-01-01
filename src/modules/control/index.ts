@@ -3,7 +3,7 @@ import { ApiTags } from '@nestjs/swagger';
 import { and, asc, desc, eq, gte, ilike, ne, or, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import {
-  CountBody, CountDecisionBody, CountDto, countTolerance, DamageBody, HOLD_SLOTS, HoldDecisionBody, PalletDto, placeName, ROLE_RANK, SITE_IDS, type UserDto,
+  CountBody, CountDecisionBody, CountDto, countTolerance, DamageBody, HOLD_SLOTS, HoldDecisionBody, PalletDto, placeName, ROLE_RANK, siteIds, siteLayout, type UserDto,
 } from '@warehoused/contracts';
 import { Clock } from '../../platform/clock.js';
 import { Commands } from '../../platform/commands.js';
@@ -107,7 +107,7 @@ export class ControlService {
   }
   private async expire(tx: Tx) {
     for (const p of await this.inventory.expired(tx)) await this.inventory.block(tx, p.id, 'expired', `Lot ${p.lot} expired`, SYSTEM);
-    for (const siteId of SITE_IDS) {
+    for (const siteId of siteIds()) {
       const n = await this.inventory.expiredHolds(tx, siteId);
       if (n === (this.expiredAt.get(siteId) ?? -1)) continue;
       this.expiredAt.set(siteId, n);
@@ -118,17 +118,19 @@ export class ControlService {
   /** Rules that depend on time. Every step is recorded as done by the system. */
   async tick(tx: Tx) {
     await this.expire(tx);
-    for (const siteId of SITE_IDS) {
+    for (const siteId of siteIds()) {
       const [open] = await tx.select({ n: sql<number>`count(*)::int` }).from(counts).where(and(eq(counts.siteId, siteId), eq(counts.reason, 'scheduled'), or(eq(counts.status, 'counting'), eq(counts.status, 'recount'))));
       if (!open!.n) { const due = await this.inventory.dueForCount(tx, siteId); if (due) await this.start(tx, due, 'scheduled'); }
       const waiting = await tx.select().from(counts).where(and(eq(counts.siteId, siteId), eq(counts.status, 'review'))).orderBy(asc(counts.openedAt), asc(counts.id));
       if (waiting.length > REVIEWS_WAITING) await this.decide(tx, waiting[0]!.id, { approve: true, expectedVersion: waiting[0]!.version }, SYSTEM);
       // Nobody may be watching a demo, and deliveries stop when damaged goods have nowhere to go.
-      const held = await this.storage.held(tx, siteId);
-      if (held.length < HOLD_SLOTS - HOLD_SPARE) continue;
-      const oldest = await this.inventory.get(held[0]!, tx);
-      if (oldest.hold?.reason === 'expired') await this.inventory.writeOff(tx, oldest.id, 'Quarantine was full, oldest pallet written off', SYSTEM);
-      else await this.inventory.sendBack(tx, oldest.id, 'Quarantine was full, oldest pallet returned', SYSTEM);
+      for (const hall of siteLayout(siteId).halls) {
+        const held = await this.storage.held(tx, siteId, hall.code);
+        if (held.length < HOLD_SLOTS - HOLD_SPARE) continue;
+        const oldest = await this.inventory.get(held[0]!, tx);
+        if (oldest.hold?.reason === 'expired') await this.inventory.writeOff(tx, oldest.id, 'Quarantine was full, oldest pallet written off', SYSTEM);
+        else await this.inventory.sendBack(tx, oldest.id, 'Quarantine was full, oldest pallet returned', SYSTEM);
+      }
     }
   }
 

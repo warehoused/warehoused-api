@@ -12,6 +12,8 @@ export const shipments = shipmentsSchema.table('shipments', {
   destSiteId: text('dest_site_id'),
   origin: text('origin').notNull(),
   destination: text('destination').notNull(),
+  /** The part of the building its goods come from or go to. Null for old shipments. */
+  hall: text('hall'),
   status: text('status').$type<ShipmentStatus>().notNull(),
   held: boolean('held').notNull().default(false),
   pallets: integer('pallets').notNull(),

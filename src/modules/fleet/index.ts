@@ -4,8 +4,8 @@ import { ApiTags } from '@nestjs/swagger';
 import { and, asc, desc, eq, inArray, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import {
-  DispatchForkliftBody, dockX, ForkliftDto, parseDockId, parsePlace, placePoint, SITE_LAYOUTS, siteLayout, Suggestion, TaskDto, toWorld, TruckDto, VersionBody, YARD,
-  type EquipmentKind, type Spot, type TaskKind, type UserDto, type VisitDto,
+  DispatchForkliftBody, dockHall, dockX, docksOf, ForkliftDto, parseDockId, parsePlace, PersonDto, placePoint, siteIds, SITE_LAYOUTS, siteLayout, spotHall, Suggestion, TaskDto, toWorld, TruckDto, VersionBody, YARD,
+  type Area, type EquipmentKind, type Hall, type Spot, type TaskKind, type UserDto, type VisitDto,
 } from '@warehoused/contracts';
 import { Commands } from '../../platform/commands.js';
 import { DB, type Database, type Tx } from '../../platform/db.js';
@@ -17,16 +17,20 @@ import { Positions } from '../../platform/positions.js';
 import { InventoryModule, InventoryService } from '../inventory/index.js';
 import { StorageModule, StorageService } from '../storage/index.js';
 import { ShipmentsModule, ShipmentsService } from '../shipments/index.js';
-import { forklifts, tasks, trucks } from './schema.js';
+import { forklifts, people, tasks, trucks } from './schema.js';
 import { suggestForklifts } from './suggest.js';
 
 const MAX_PER_DOCK = 2;
 /** Which equipment does which work. */
-const WORKER: Record<TaskKind, EquipmentKind> = { unload: 'forklift', load: 'forklift', move: 'forklift', putaway: 'reach', pick: 'reach', quarantine: 'reach', replenish: 'reach', check: 'checker', case: 'jack', count: 'picker' };
+const WORKER: Record<TaskKind, EquipmentKind[]> = { unload: ['dock'], load: ['dock'], move: ['dock'], putaway: ['reach'], pick: ['reach'], quarantine: ['reach'], replenish: ['reach'], check: ['checker'], wrap: ['packer'], case: ['triple', 'jack'], count: ['picker'] };
+/** Pallets a selector takes on one trip. */
+const FORKS: Partial<Record<EquipmentKind, number>> = { triple: 3 };
+/** Who does a task: the team of the hall where it starts, or for a truck, where its dock is. */
+const teamOf = (t: { dockId: string | null; from: Spot }): Hall => spotHall(t.dockId ? { type: 'dock', dockId: t.dockId } : t.from);
 type Task = typeof tasks.$inferSelect;
 const aisleOf = (spot: Spot | null) => { const p = spot?.type === 'place' ? parsePlace(spot.placeId) : null; return p?.kind === 'rack' ? p.aisle : null; };
-/** There is room for one vehicle in an aisle. When an order waits for more from it, a second one sets off, to arrive as the first leaves. */
-const perAisle = (kind: TaskKind) => (kind === 'pick' ? 2 : 1);
+/** Aisle trucks and counters in one aisle. Two vehicles can pass, but these stop for long. Selectors on their rounds are not counted. */
+const PER_AISLE = 2;
 
 /** Trucks, forklifts and the pallet moves they carry out. */
 @Injectable()
@@ -77,10 +81,10 @@ export class FleetService {
       await this.saveTruck(tx, truckId, truck.status === 'in_transit' ? { shipmentId: null, status: 'off_site', siteId: null } : { shipmentId: null });
     });
     bus.on('visit.docked.v1', 'fleet.docked', ({ visit }, tx) => this.createTasks(tx, visit));
-    bus.on('task.requested.v1', 'fleet.request', async ({ task }, tx) => {
+    bus.on('task.requested.v1', 'fleet.request', async ({ task, more }, tx) => {
       const [row] = await tx.insert(tasks).values({ id: randomUUID(), ...task }).returning();
       await changed(tx, 'task', row);
-      await this.schedule(tx, task.siteId);
+      if (!more) await this.schedule(tx, task.siteId);
     });
     bus.on('work.ready.v1', 'fleet.ready', ({ siteId }, tx) => this.schedule(tx, siteId));
     bus.on('shipment.hold_changed.v1', 'fleet.hold', async ({ shipmentId, held }, tx) => {
@@ -132,18 +136,18 @@ export class FleetService {
   /** Decides where a pallet goes, as late as possible. Null when there is no room right now. */
   private async destination(tx: Tx, task: Task, busy: ReadonlyMap<string, number>): Promise<Spot | null> {
     if (task.to) return task.to;
-    if (task.kind === 'count') return task.from;
-    const pallet = await this.inventory.get(task.palletId, tx);
+    if (task.kind === 'count' || task.kind === 'wrap') return task.from;
+    const pallet = await this.inventory.get(task.palletId, tx), hall = teamOf(task);
     const place = (placeId: string): Spot => ({ type: 'place', placeId });
     const keep = async (id: string | null) => (id ? place(await this.storage.reserve(tx, id, pallet)) : null);
-    if (task.kind === 'unload') return keep(await this.storage.lane(tx, task.siteId, 'in', parseDockId(task.dockId!).index));
-    if (task.kind === 'move') return keep(await this.storage.lane(tx, task.siteId, 'in', null));
-    if (task.kind === 'quarantine') return keep(await this.storage.hold(tx, task.siteId));
+    if (task.kind === 'unload') return keep(await this.storage.lane(tx, task.siteId, hall, 'in', parseDockId(task.dockId!).index));
+    if (task.kind === 'move') return keep(await this.storage.lane(tx, task.siteId, hall, 'in', null));
+    if (task.kind === 'quarantine') return keep(await this.storage.hold(tx, task.siteId, hall.code));
     if (task.kind === 'pick' || task.kind === 'case') {
       // Pallets of one shipment wait together.
-      const mates = task.shipmentId ? await tx.select({ to: tasks.to }).from(tasks).where(and(eq(tasks.shipmentId, task.shipmentId), inArray(tasks.kind, ['pick', 'case']), sql`${tasks.to} is not null`)).limit(1) : [];
-      const mate = mates[0]?.to?.type === 'place' ? parsePlace(mates[0].to.placeId) : null;
-      const lane = await this.storage.lane(tx, task.siteId, 'out', mate?.kind === 'lane' ? mate.dock : null, !!mate);
+      const mates = task.shipmentId ? await tx.select({ to: tasks.to }).from(tasks).where(and(eq(tasks.shipmentId, task.shipmentId), inArray(tasks.kind, ['pick', 'case']), sql`${tasks.to} is not null`)) : [];
+      const docks = mates.flatMap((m) => { const p = m.to?.type === 'place' ? parsePlace(m.to.placeId) : null; return p?.kind === 'lane' && dockHall(siteLayout(task.siteId), p.dock).hall === hall ? [p.dock] : []; });
+      const lane = await this.storage.lane(tx, task.siteId, hall, 'out', docks[0] ?? null, mates.length > 0);
       // The cases are promised last, when nothing else can stop the task from starting.
       if (task.kind === 'case') { if (!lane || !(task.stops = await this.inventory.planCases(tx, pallet))) return null; }
       return keep(lane);
@@ -151,10 +155,10 @@ export class FleetService {
     // An operator may have chosen the position already.
     const chosen = await this.storage.reserved(tx, pallet.id, 'rack');
     if (chosen) return place(chosen);
-    return keep((await this.storage.suggest(tx, task.siteId, pallet, pallet.placeId, busy))[0]?.id ?? null);
+    return keep((await this.inventory.positions(tx, pallet, busy))[0]?.id ?? null);
   }
 
-  /** Pairs waiting pallets with free equipment. Forklifts sent to a dock by an operator serve it first. */
+  /** Pairs waiting pallets with free people and equipment of their hall. Dock workers sent to a dock by an operator serve it first. */
   private async schedule(tx: Tx, siteId: string) {
     const pending = await tx.select().from(tasks).where(and(eq(tasks.siteId, siteId), eq(tasks.status, 'pending'), eq(tasks.held, false))).orderBy(desc(tasks.priority), asc(tasks.seq));
     if (!pending.length) return;
@@ -163,33 +167,46 @@ export class FleetService {
     const active = await tx.select().from(tasks).where(and(eq(tasks.siteId, siteId), eq(tasks.status, 'assigned')));
     const load = new Map<string, number>();
     for (const t of active) if (t.dockId) load.set(t.dockId, (load.get(t.dockId) ?? 0) + 1);
-    const busy = new Map<string, number>(), enter = (t: { from: Spot; to: Spot | null; stops: TaskDto['stops'] }) => { for (const a of new Set([aisleOf(t.from), aisleOf(t.to), ...(t.stops ?? []).map((s) => aisleOf({ type: 'place', placeId: s.placeId }))])) if (a) busy.set(a, (busy.get(a) ?? 0) + 1); };
+    const busy = new Map<string, number>(), enter = (t: { kind: TaskKind; from: Spot; to: Spot | null }) => { if (t.kind !== 'case') for (const a of new Set([aisleOf(t.from), aisleOf(t.to)])) if (a) busy.set(a, (busy.get(a) ?? 0) + 1); };
     active.forEach(enter);
-    const queue = (t: Task) => (t.dockId ? load.get(t.dockId) ?? 0 : Math.max(...[t.from, t.to].map((s) => busy.get(aisleOf(s) ?? '') ?? 0)));
+    const queue = (t: Task) => (t.dockId ? load.get(t.dockId) ?? 0 : t.kind === 'case' ? 0 : Math.max(...[t.from, t.to].map((s) => busy.get(aisleOf(s) ?? '') ?? 0)));
 
-    const assign = async (task: Task, forklift: (typeof free)[number]) => {
-      pending.splice(pending.indexOf(task), 1);
-      const to = await this.destination(tx, task, busy);
-      if (!to) return;
-      enter({ from: task.from, to, stops: task.stops });
+    const assign = async (wanted: Task[], forklift: (typeof free)[number]) => {
+      const trip: Task[] = [];
+      for (const task of wanted) {
+        pending.splice(pending.indexOf(task), 1);
+        const to = await this.destination(tx, task, busy);
+        if (to) trip.push({ ...task, to });
+      }
+      if (!trip.length) return;
       free.splice(free.indexOf(forklift), 1);
-      if (task.dockId) load.set(task.dockId, (load.get(task.dockId) ?? 0) + 1);
-      if (task.kind === 'putaway' || task.kind === 'quarantine') await this.inventory.setMoving(tx, task.palletId);
-      const dto = await this.saveTask(tx, task.id, { status: 'assigned', forkliftId: forklift.id, to, stops: task.stops });
-      await this.saveForklift(tx, forklift.id, { status: 'working', taskId: task.id });
-      await command(tx, { type: 'forklift.task', forkliftId: forklift.id, task: dto });
+      const orders: TaskDto[] = [];
+      for (const [i, task] of trip.entries()) {
+        enter(task);
+        if (task.dockId) load.set(task.dockId, (load.get(task.dockId) ?? 0) + 1);
+        if (task.kind === 'putaway' || task.kind === 'quarantine') await this.inventory.setMoving(tx, task.palletId);
+        orders.push(await this.saveTask(tx, task.id, { status: 'assigned', forkliftId: forklift.id, to: task.to, stops: task.stops, trip: i }));
+      }
+      const [task, ...also] = orders;
+      await this.saveForklift(tx, forklift.id, { status: 'working', taskId: task!.id });
+      await command(tx, { type: 'forklift.task', forkliftId: forklift.id, task: task!, also });
     };
     for (const f of [...free]) {
       const task = f.dockId && pending.find((t) => t.dockId === f.dockId);
-      if (task) await assign(task, f);
+      if (task) await assign([task], f);
     }
+    const able = (t: Task) => free.filter((f) => f.hall === teamOf(t).code && WORKER[t.kind].includes(f.kind));
     for (;;) {
-      const kinds = new Set(free.map((f) => f.kind));
-      // Trucks with no forklift and empty aisles come first, then second helpers.
-      const task = pending.filter((t) => kinds.has(WORKER[t.kind])).map((t) => ({ t, n: queue(t) })).filter((x) => x.n < (x.t.dockId ? MAX_PER_DOCK : perAisle(x.t.kind)))
+      // Trucks nobody serves yet and empty aisles come first, then second helpers.
+      const task = pending.filter((t) => able(t).length).map((t) => ({ t, n: queue(t) })).filter((x) => x.n < (x.t.dockId ? MAX_PER_DOCK : PER_AISLE))
         .sort((a, b) => b.t.priority - a.t.priority || a.n - b.n)[0]?.t;
       if (!task) return;
-      await assign(task, this.nearest(free.filter((f) => f.kind === WORKER[task.kind]), task));
+      if (task.kind !== 'case') { await assign([task], this.nearest(able(task), task)); continue; }
+      // One round for several pallets: first those of the same order, then whatever waits longest.
+      const hall = teamOf(task), others = pending.filter((t) => t !== task && t.kind === 'case' && teamOf(t) === hall), round = [task, ...others.filter((t) => t.shipmentId === task.shipmentId), ...others.filter((t) => t.shipmentId !== task.shipmentId)];
+      const crew = able(task), size = (f: (typeof free)[number]) => FORKS[f.kind] ?? 1, large = crew.filter((f) => size(f) > 1), small = crew.filter((f) => size(f) === 1);
+      const f = this.nearest(round.length > 1 ? (large.length ? large : small) : small.length ? small : large, task);
+      await assign(round.slice(0, size(f)), f);
     }
   }
   /** The closest one, unless its battery is nearly empty and another is free. */
@@ -211,7 +228,9 @@ export class FleetService {
     if ((task.kind === 'check') !== !!result.check || (task.kind === 'count') !== (result.count !== undefined) || (result.missing && task.kind !== 'unload')) throw conflict(`That report does not fit a ${task.kind} task`);
     const done = await this.saveTask(tx, taskId, { status: 'done' });
     const f = await this.forklift(tx, forkliftId);
-    await this.saveForklift(tx, forkliftId, { taskId: null, movesToday: f.movesToday + 1, status: f.recallNext ? 'recalled' : 'idle', recallNext: false });
+    // A selector may still have other pallets of the same trip on the forks.
+    const [next] = await tx.select({ id: tasks.id }).from(tasks).where(and(eq(tasks.forkliftId, forkliftId), eq(tasks.status, 'assigned'))).orderBy(asc(tasks.trip)).limit(1);
+    await this.saveForklift(tx, forkliftId, { movesToday: f.movesToday + 1, ...(next ? { taskId: next.id } : { taskId: null, status: f.recallNext ? 'recalled' : 'idle', recallNext: false }) });
     await emit(tx, 'task.completed.v1', { task: done, actor: forkliftId, ...result });
     await this.schedule(tx, task.siteId);
   }
@@ -220,8 +239,9 @@ export class FleetService {
     const f = await this.forklift(tx, id);
     assertVersion(f, expectedVersion);
     const { siteId, index } = parseDockId(dockId);
-    if (siteId !== f.siteId || index >= siteLayout(siteId).docks) throw conflict(`${id} works at ${f.siteId}`);
-    if (f.kind !== 'forklift') throw conflict(`${id} works inside and cannot serve a bay`);
+    if (siteId !== f.siteId || index < 0 || index >= docksOf(siteLayout(siteId))) throw conflict(`${id} works at ${f.siteId}`);
+    if (f.kind !== 'dock') throw conflict(`${id} works inside and cannot serve a dock`);
+    if (dockHall(siteLayout(siteId), index).hall.code !== f.hall) throw conflict(`${id} works in hall ${f.hall}`);
     if (f.status === 'fault') throw conflict(`${id} is out of service`);
     const saved = await this.saveForklift(tx, id, { dockId, recallNext: false, status: f.status === 'working' ? 'working' : 'idle' });
     await this.schedule(tx, f.siteId);
@@ -236,9 +256,9 @@ export class FleetService {
     return ForkliftDto.parse(await this.saveForklift(tx, id, { dockId: null, recallNext: busy, status: busy ? 'working' : 'recalled' }));
   }
   async breakDown(tx: Tx, siteId: string, seconds: number) {
-    const all = await tx.select().from(forklifts).where(and(eq(forklifts.siteId, siteId), eq(forklifts.kind, 'forklift'), inArray(forklifts.status, ['working', 'idle']))).orderBy(asc(forklifts.id));
+    const all = await tx.select().from(forklifts).where(and(eq(forklifts.siteId, siteId), inArray(forklifts.kind, ['dock', 'reach']), inArray(forklifts.status, ['working', 'idle']))).orderBy(asc(forklifts.id));
     const f = all.find((x) => x.status === 'working') ?? all[0];
-    if (!f) throw conflict('No forklift is in service here right now');
+    if (!f) throw conflict('No equipment is in service here right now');
     if (f.taskId) await this.saveTask(tx, f.taskId, { status: 'pending', forkliftId: null });
     const saved = await this.saveForklift(tx, f.id, { status: 'fault', taskId: null, dockId: null, recallNext: false });
     await command(tx, { type: 'forklift.fault', forkliftId: f.id, seconds });
@@ -271,6 +291,7 @@ export class FleetService {
   async trucks() { return (await this.database.db.select().from(trucks).orderBy(asc(trucks.id))).map((t) => TruckDto.parse(t)); }
   async forklifts() { return (await this.database.db.select().from(forklifts).orderBy(asc(forklifts.id))).map((f) => ForkliftDto.parse(f)); }
   async openTasks() { return (await this.database.db.select().from(tasks).where(inArray(tasks.status, ['pending', 'assigned'])).orderBy(asc(tasks.seq))).map((t) => TaskDto.parse(t)); }
+  async people() { return (await this.database.db.select().from(people).orderBy(asc(people.id))).map((p) => PersonDto.parse(p)); }
   async findForklift(id: string) { return ForkliftDto.parse(await this.forklift(this.database.db, id)); }
   async suggest(dockId: string) { return suggestForklifts(await this.forklifts(), dockId, this.where); }
 }
@@ -284,6 +305,8 @@ class FleetController {
   async trucks(@CurrentUser() user: UserDto) { return (await this.service.trucks()).filter((t) => canSee(user, t.siteId)); }
   @Get('forklifts') @Route('Forklifts', 'viewer', { returns: z.array(ForkliftDto) })
   async forklifts(@CurrentUser() user: UserDto) { return (await this.service.forklifts()).filter((f) => canSee(user, f.siteId)); }
+  @Get('people') @Route('Who works where, with role and shift', 'viewer', { returns: z.array(PersonDto) })
+  async people(@CurrentUser() user: UserDto) { return (await this.service.people()).filter((p) => canSee(user, p.siteId)); }
   @Get('tasks') @Route('Open pallet moves', 'viewer', { returns: z.array(TaskDto) })
   async tasks(@CurrentUser() user: UserDto) { return (await this.service.openTasks()).filter((t) => canSee(user, t.siteId)); }
 
@@ -315,16 +338,39 @@ class FleetController {
 @Module({ imports: [InventoryModule, ShipmentsModule, StorageModule], controllers: [FleetController], providers: [FleetService], exports: [FleetService] })
 export class FleetModule {}
 
+/** Selectors per area: on triple jacks, and on single jacks for small orders. Every hall also has the rest of a team. */
+const SELECTORS: Record<Area, [triple: number, jack: number]> = { dry: [4, 1], cooler: [3, 1], frozen: [2, 1] };
+const KIT: Record<EquipmentKind, { prefix: string; model: string; role: PersonDto['role'] }> = {
+  reach: { prefix: 'RT', model: 'Atlas Aisle 16', role: 'forklift_driver' }, triple: { prefix: 'TJ', model: 'Volt Triple 36', role: 'selector' }, jack: { prefix: 'PJ', model: 'Volt PJ20', role: 'selector' },
+  dock: { prefix: 'DJ', model: 'Volt Dock 25', role: 'dock_worker' }, picker: { prefix: 'OP', model: 'Volt Lift 12', role: 'counter' }, checker: { prefix: 'RC', model: 'On foot', role: 'receiver' },
+  packer: { prefix: 'PA', model: 'On foot', role: 'packer' }, supervisor: { prefix: 'SV', model: 'On foot', role: 'supervisor' },
+};
+
 export async function seedFleet(tx: Tx, rand: () => number) {
   const carriers = ['Warehoused', 'Fjordline', 'Amberway', 'Greenhaul', 'Kestrel'];
-  const names = ['Mara Quill', 'Oskar Bend', 'Lena Forde', 'Idris Cole', 'Tomas Rey', 'Nadia Pike', 'Hugo Lamb', 'Priya Nair', 'Sven Holt', 'Ada Marsh', 'Luca Finn', 'Rosa Vale'];
+  const first = ['Mara', 'Oskar', 'Lena', 'Idris', 'Tomas', 'Nadia', 'Hugo', 'Priya', 'Sven', 'Ada', 'Luca', 'Rosa'], family = ['Quill', 'Bend', 'Forde', 'Cole', 'Rey', 'Pike', 'Lamb', 'Nair', 'Holt', 'Marsh', 'Finn', 'Vale', 'Okoro'];
+  // 12 first names and 13 family names only repeat a pair after 156 people.
+  const name = (i: number) => `${first[i % first.length]} ${family[i % family.length]}`;
   const plate = () => `${String.fromCharCode(65 + rand() * 26, 65 + rand() * 26)}${10 + Math.floor(rand() * 89)} ${String.fromCharCode(65 + rand() * 26, 65 + rand() * 26, 65 + rand() * 26)}`;
-  await tx.insert(trucks).values(Array.from({ length: 25 }, (_, i) => ({ id: `TRK-${2101 + i * 7}`, carrier: carriers[i % 5]!, driver: names[i % names.length]!, plate: plate() })));
-  const crew = (kind: EquipmentKind, n: number, first: number, prefix: string, model: (i: number) => string) => SITE_LAYOUTS.flatMap((s, si) => Array.from({ length: n }, (_, i) => ({
-    id: `${prefix}-${first + si * n + i}`, siteId: s.id, kind, model: model(i), operator: names[(si * n + i + first) % names.length]!, slot: i,
-  })));
-  await tx.insert(forklifts).values([
-    ...crew('forklift', 4, 10, 'FL', (i) => (i % 2 ? 'Volt E25' : 'Atlas 30E')), ...crew('reach', 4, 40, 'RT', () => 'Atlas Aisle 12'), ...crew('checker', 1, 70, 'CK', () => 'Goods-in clerk'), ...crew('picker', 2, 80, 'PK', () => 'Volt OP10'), ...crew('jack', 2, 90, 'PJ', () => 'Volt PJ20'),
-  ]);
+  await tx.insert(trucks).values(Array.from({ length: 25 }, (_, i) => ({ id: `TRK-${2101 + i * 7}`, carrier: carriers[i % 5]!, driver: name(i + 100), plate: plate() })));
+  const staff: (typeof people.$inferInsert)[] = [], fleet: (typeof forklifts.$inferInsert)[] = [], made = new Map<EquipmentKind, number>();
+  const hire = (siteId: string, hall: string, kind: EquipmentKind, slot: number) => {
+    const n = (made.get(kind) ?? 0) + 1, kit = KIT[kind], id = `EMP-${101 + staff.length}`, operator = name(staff.length);
+    made.set(kind, n);
+    staff.push({ id, siteId, name: operator, role: kit.role, shift: 'early', hall: kind === 'supervisor' ? null : hall });
+    fleet.push({ id: `${kit.prefix}-${String(n).padStart(2, '0')}`, siteId, hall, kind, model: kit.model, operator, personId: id, slot });
+  };
+  for (const siteId of siteIds()) {
+    const { halls } = siteLayout(siteId);
+    for (const h of halls) {
+      const [triples, jacks] = SELECTORS[h.area];
+      for (let i = 0; i < triples + jacks; i++) hire(siteId, h.code, i < triples ? 'triple' : 'jack', i);
+      for (const kind of ['reach', 'dock'] as const) for (let i = 0; i < 2; i++) hire(siteId, h.code, kind, i);
+      for (const kind of ['checker', 'picker', 'packer'] as const) hire(siteId, h.code, kind, 0);
+    }
+    hire(siteId, halls[Math.floor(halls.length / 2)]!.code, 'supervisor', 0);
+  }
+  await tx.insert(people).values(staff);
+  await tx.insert(forklifts).values(fleet);
 }
 export { suggestForklifts } from './suggest.js';

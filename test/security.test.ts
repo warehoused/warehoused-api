@@ -83,8 +83,9 @@ describe('access', () => {
       expect(rows.every((r) => ['WH-01', 'WH-02'].includes(r.siteId))).toBe(true);
     }
     expect((await h.request('GET', '/api/v1/pallets?siteId=WH-05', { cookie })).status).toBe(403);
-    expect((await h.request('POST', '/api/v1/forklifts/FL-26/recall', { cookie, body: { expectedVersion: 1 } })).status).toBe(403);
-    const hits = (await h.request('GET', '/api/v1/search?q=FL-2', { cookie })).body as { siteId: string }[];
+    const other = (await h.bootstrap()).forklifts.find((f) => f.siteId === 'WH-05')!.id;
+    expect((await h.request('POST', `/api/v1/forklifts/${other}/recall`, { cookie, body: { expectedVersion: 1 } })).status).toBe(403);
+    const hits = (await h.request('GET', '/api/v1/search?q=RT-', { cookie })).body as { siteId: string }[];
     expect(hits.every((x) => x.siteId !== 'WH-05')).toBe(true);
   });
   it('refuses writes from another origin', async () => {

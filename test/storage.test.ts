@@ -1,6 +1,6 @@
 import { sql } from 'drizzle-orm';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { AREAS, parsePlace, RACK, type AisleDto, type AlertDto, type InteriorDto, type MovementDto, type PalletDto, type PlaceDto, type ReceiptDto, type StockLineDto, type Suggestion } from '@warehoused/contracts';
+import { AREAS, clash, parsePlace, siteLayout, RACK, type AisleDto, type AlertDto, type InteriorDto, type MovementDto, type PalletDto, type PlaceDto, type ReceiptDto, type StockLineDto, type Suggestion } from '@warehoused/contracts';
 import { rankPlaces, StorageService } from '../src/modules/storage/index.js';
 import { UnitOfWork } from '../src/platform/events.js';
 import { start, type Harness } from './helpers.js';
@@ -30,19 +30,24 @@ describe('the racks', () => {
       const used = places.filter((p) => p.kind === 'rack' && p.palletId);
       expect(new Set(aisles.map((a) => a.area))).toEqual(new Set(AREAS));
       expect(used.length / places.filter((p) => p.kind === 'rack').length).toBeGreaterThan(0.6);
+      const racks = used.map((p) => ({ ...(parsePlace(p.id) as { aisle: string; bay: number; level: number }), ...sku.get(p.skuId!)! }));
+      for (const a of racks) expect(clash(a, a.bay, a.level, racks.filter((b) => b !== a && b.aisle === a.aisle && b.bay % 2 === a.bay % 2))).toBeNull();
       for (const p of used) { const at = parsePlace(p.id); expect(at.kind === 'rack' && area.get(at.aisle)).toBe(sku.get(p.skuId!)!.area); }
     }
-    expect(await rows(sql`select 1 from inventory.pallets p join storage.places s on s.id = p.place_id where s.kind = 'rack' and p.weight_kg > (array[1200,1000,800,700,600,500])[s.level]`)).toEqual([]);
+    expect(await rows(sql`select 1 from inventory.pallets p join storage.places s on s.id = p.place_id where s.kind = 'rack' and p.weight_kg > (array[1200,1200,1000,1000,850,850])[s.level]`)).toEqual([]);
     await consistent();
   });
   it('ranks positions by area, weight, distance and speed', () => {
     const aisle = (letter: string, over: Partial<AisleDto> = {}): AisleDto => ({ id: `WH-02-${letter}`, siteId: 'WH-02', letter, area: 'dry', speed: 'medium', levels: 5, status: 'open', picks: false, version: 1, ...over });
-    const goods = { skuId: 'X', area: 'dry' as const, speed: 'fast' as const, weightKg: 750 };
-    const free = ['WH-02-A01-1', 'WH-02-A01-4', 'WH-02-B01-1', 'WH-02-C01-1', 'WH-02-D01-1'];
-    const best = rankPlaces(free, [aisle('A', { speed: 'fast' }), aisle('B'), aisle('C', { area: 'frozen' }), aisle('D', { status: 'closed' })], goods, -25, new Map());
-    expect(best.map((s) => s.id)).toEqual(['WH-02-A01-1', 'WH-02-B01-1']);
+    const goods = { skuId: 'X', area: 'dry' as const, speed: 'fast' as const, weightKg: 1100, allergens: [], odour: null };
+    const free = ['WH-02-DA0101', 'WH-02-DA0104', 'WH-02-DB0101', 'WH-02-DC0101', 'WH-02-DD0101'];
+    const best = rankPlaces(free, [aisle('DA', { speed: 'fast' }), aisle('DB'), aisle('DC', { area: 'frozen' }), aisle('DD', { status: 'closed' })], goods, -70, new Map());
+    expect(best.map((s) => s.id)).toEqual(['WH-02-DA0101', 'WH-02-DB0101']);
     expect(best[0]).toMatchObject({ recommended: true });
     expect(best[0]!.reasons).toContain('Fast-moving aisle');
+    const nuts = { ...goods, allergens: ['nuts'] }, over = [{ aisle: 'DB', bay: 1, level: 3, allergens: ['nuts'], odour: null }];
+    expect(rankPlaces(free, [aisle('DA'), aisle('DB')], goods, -70, new Map(), undefined, over).map((s) => s.id)).toEqual(['WH-02-DA0101']);
+    expect(rankPlaces(free, [aisle('DB')], nuts, -70, new Map(), undefined, over)).toHaveLength(1);
     expect(goods.weightKg).toBeGreaterThan(RACK.maxKg[3]!);
   });
 });
@@ -103,7 +108,7 @@ describe('putaway by hand', () => {
   const stored = async (siteId: string, q: string) => (await get<PalletDto[]>(`pallets?siteId=${siteId}&q=${q}`)).filter((p) => p.status === 'stored');
   it('moves a pallet to the position an operator chose', async () => {
     const p = (await stored('WH-02', 'Peas'))[0]!, options = await get<Suggestion[]>(`pallets/${p.id}/places`, operator);
-    expect(options[0]!.reasons).toContain('Frozen area');
+    expect(options[0]!.reasons).toContain('Freezer area');
     const last = (await h.bootstrap()).lastCommandId, before = p.placeId;
     expect((await send('POST', `pallets/${p.id}/putaway`, { placeId: options[0]!.id, expectedVersion: p.version }, operator)).body).toMatchObject({ status: 'moving' });
     await h.work(await commandsAfter(last));
@@ -118,7 +123,7 @@ describe('putaway by hand', () => {
     expect((await send('POST', `pallets/${p.id}/move`, { to: 1, expectedVersion: p.version })).status).toBe(409);
   });
   it('never gives one position to two pallets', async () => {
-    const [a, b] = await stored('WH-01', 'Carton'), [best] = await get<Suggestion[]>(`pallets/${a!.id}/places`);
+    const [a, b] = await stored('WH-01', 'Cola'), [best] = await get<Suggestion[]>(`pallets/${a!.id}/places`);
     const results = await Promise.all([a!, b!].map((p) => send('POST', `pallets/${p.id}/putaway`, { placeId: best!.id, expectedVersion: p.version })));
     expect(results.map((r) => r.status).sort()).toEqual([200, 409]);
   });
@@ -128,41 +133,42 @@ describe('aisle configuration', () => {
   const body = (a: AisleDto, over = {}) => ({ area: a.area, speed: a.speed, levels: a.levels, status: a.status, picks: a.picks, expectedVersion: a.version, ...over });
   const aisle = async (id: string) => (await get<AisleDto[]>('aisles')).find((a) => a.id === id)!;
   it('protects the stock in an aisle', async () => {
-    const a = await aisle('WH-03-E');
-    const preview = (await send('POST', 'aisles/WH-03-E/preview', body(a, { area: 'dry', levels: 1 }))).body;
+    const a = await aisle('WH-03-FA');
+    const preview = (await send('POST', 'aisles/WH-03-FA/preview', body(a, { area: 'dry', levels: 1 }))).body;
     expect(preview.allowed).toBe(false);
-    expect(preview.problems).toHaveLength(2);
-    expect((await send('PUT', 'aisles/WH-03-E', body(a, { area: 'dry' }))).status).toBe(409);
-    expect((await send('PUT', 'aisles/WH-03-E', body(a, { levels: 6 }))).status).toBe(409);
+    expect(preview.problems).toHaveLength(3);
+    expect((await send('PUT', 'aisles/WH-03-FA', body(a, { area: 'dry' }))).status).toBe(409);
+    expect((await send('PUT', 'aisles/WH-03-FA', body(a, { levels: 6 }))).status).toBe(409);
   });
   it('closes an aisle: nothing is put away or picked there, and capacity follows levels', async () => {
-    const a = await aisle('WH-03-E');
-    const closed = await send('PUT', 'aisles/WH-03-E', body(a, { status: 'closed' }));
+    const a = await aisle('WH-03-FA');
+    const closed = await send('PUT', 'aisles/WH-03-FA', body(a, { status: 'closed' }));
     expect(closed.body).toMatchObject({ status: 'closed', version: a.version + 1 });
-    expect((await send('PUT', 'aisles/WH-03-E', body(a, { speed: 'slow' }))).status).toBe(409);
+    expect((await send('PUT', 'aisles/WH-03-FA', body(a, { speed: 'slow' }))).status).toBe(409);
     const p = (await get<PalletDto[]>('pallets?siteId=WH-03&q=Peas')).find((x) => x.status === 'stored')!;
-    expect((await get<Suggestion[]>(`pallets/${p.id}/places`)).some((s) => s.id.startsWith('WH-03-E'))).toBe(false);
-    expect((await send('PUT', 'aisles/WH-03-E', body(closed.body, { status: 'open' }))).status).toBe(200);
+    expect((await get<Suggestion[]>(`pallets/${p.id}/places`)).some((s) => s.id.startsWith('WH-03-FA'))).toBe(false);
+    expect((await send('PUT', 'aisles/WH-03-FA', body(closed.body, { status: 'open' }))).status).toBe(200);
   });
-  it('changes the area of an empty aisle', async () => {
-    await h.database.db.execute(sql`update storage.places set status = 'free', pallet_id = null, sku_id = null where site_id = 'WH-01' and aisle = 'E'`);
-    const a = await aisle('WH-01-E');
-    expect((await send('PUT', 'aisles/WH-01-E', body(a, { area: 'cooler', levels: 3 }))).body).toMatchObject({ area: 'cooler', levels: 3 });
-    expect((await get<{ id: string; capacity: number }[]>('sites')).find((s) => s.id === 'WH-01')!.capacity).toBe(512 - 16);
+  it('changes the levels of an empty aisle, but never its temperature', async () => {
+    await h.database.db.execute(sql`update storage.places set status = 'free', pallet_id = null, sku_id = null where site_id = 'WH-01' and aisle = 'DD'`);
+    const a = await aisle('WH-01-DD');
+    expect((await send('PUT', 'aisles/WH-01-DD', body(a, { area: 'cooler' }))).status).toBe(409);
+    expect((await send('PUT', 'aisles/WH-01-DD', body(a, { levels: 3 }))).body).toMatchObject({ area: 'dry', levels: 3 });
+    expect((await get<{ id: string; capacity: number }[]>('sites')).find((s) => s.id === 'WH-01')!.capacity).toBe(576 - 12);
   });
 });
 
 it('lets an order that has started use more of the lanes than a new one', async () => {
-  const total = (await interior('WH-04')).places.filter((p) => p.kind === 'lane').length, storage = h.app.get(StorageService), undo = new Error('undo');
+  const hall = siteLayout('WH-04').halls[0]!, total = hall.docks * 12, storage = h.app.get(StorageService), undo = new Error('undo');
   await expect(h.app.get(UnitOfWork).run(async (tx) => {
     const take = (left: number) => tx.execute(sql`update storage.places set status = case when n <= ${left} then 'free' else 'blocked' end, pallet_id = null
-      from (select id as at, row_number() over (order by id) as n from storage.places where site_id = 'WH-04' and kind = 'lane') x where id = x.at`);
+      from (select id as at, row_number() over (order by id) as n from storage.places where site_id = 'WH-04' and id < 'WH-04-L04' and kind = 'lane') x where id = x.at`);
     await take(total / 2);
-    expect(await storage.lane(tx, 'WH-04', 'out', null)).toBeNull();
-    expect(await storage.lane(tx, 'WH-04', 'out', 0, true)).not.toBeNull();
+    expect(await storage.lane(tx, 'WH-04', hall, 'out', null)).toBeNull();
+    expect(await storage.lane(tx, 'WH-04', hall, 'out', 0, true)).not.toBeNull();
     await take(total / 4);
-    expect(await storage.lane(tx, 'WH-04', 'out', 0, true)).toBeNull();
-    expect(await storage.lane(tx, 'WH-04', 'in', null)).not.toBeNull();
+    expect(await storage.lane(tx, 'WH-04', hall, 'out', 0, true)).toBeNull();
+    expect(await storage.lane(tx, 'WH-04', hall, 'in', null)).not.toBeNull();
     throw undo;
   })).rejects.toBe(undo);
 });
@@ -172,8 +178,8 @@ describe('access', () => {
     const viewer = await h.login('viewer'), a = (await get<AisleDto[]>('aisles'))[0]!, allowed = (await get<{ sites: string[] }>('auth/me', operator)).sites;
     const other = ['WH-01', 'WH-02', 'WH-03', 'WH-04', 'WH-05'].find((s) => !allowed.includes(s))!;
     expect((await send('PUT', `aisles/${a.id}`, { area: a.area, speed: a.speed, levels: a.levels, status: a.status, picks: a.picks, expectedVersion: a.version }, operator)).status).toBe(403);
-    const p = (await get<PalletDto[]>('pallets?siteId=WH-02&q=Glove'))[0]!;
-    expect((await send('POST', `pallets/${p.id}/putaway`, { placeId: 'WH-02-A01-1', expectedVersion: p.version }, viewer)).status).toBe(403);
+    const p = (await get<PalletDto[]>('pallets?siteId=WH-02&q=Cola'))[0]!;
+    expect((await send('POST', `pallets/${p.id}/putaway`, { placeId: 'WH-02-DA0101', expectedVersion: p.version }, viewer)).status).toBe(403);
     for (const path of [`sites/${other}/interior`, `movements?siteId=${other}`, `receipts?siteId=${other}`]) expect((await h.request('GET', `/api/v1/${path}`, { cookie: operator })).status).toBe(403);
     expect((await get<AisleDto[]>('aisles', operator)).every((x) => allowed.includes(x.siteId))).toBe(true);
   });

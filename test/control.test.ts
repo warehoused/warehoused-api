@@ -1,6 +1,6 @@
 import { sql } from 'drizzle-orm';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { countTolerance, FACES_PER_PRODUCT, freshness, parsePlace, type AisleDto, type AlertDto, type CountDto, type InteriorDto, type MovementDto, type PalletDto, type PlaceDto, type ReceiptDto, type StockLineDto, type TaskDto } from '@warehoused/contracts';
+import { countTolerance, freshness, parsePlace, PICK_FACES, type AisleDto, type AlertDto, type CountDto, type InteriorDto, type MovementDto, type PalletDto, type PlaceDto, type ReceiptDto, type StockLineDto, type TaskDto } from '@warehoused/contracts';
 import { DemoService } from '../src/demo.js';
 import { InventoryService } from '../src/modules/inventory/index.js';
 import { UnitOfWork } from '../src/platform/events.js';
@@ -33,11 +33,11 @@ async function consistent() {
 describe('cycle counts', () => {
   const count = async (palletId: string, cookie = operator) => { const p = await pallet(palletId), last = await lastCommand(), res = await send('counts', { placeId: p.placeId }, cookie); return { p, last, res, c: res.body as CountDto }; };
   it('are blind, and lock the pallet until they are done', async () => {
-    const [target] = await stored('WH-01', 'Carton'), { p, last, c } = await count(target!.id);
+    const [target] = await stored('WH-01', 'Cola'), { p, last, c } = await count(target!.id);
     expect(c).toMatchObject({ status: 'counting', expected: null, counted: null });
     const locked = await pallet(p.id);
     expect(locked.counting).toBe(true);
-    expect((await send(`pallets/${p.id}/putaway`, { placeId: 'WH-01-A01-2', expectedVersion: locked.version })).status).toBe(409);
+    expect((await send(`pallets/${p.id}/putaway`, { placeId: 'WH-01-DA0102', expectedVersion: locked.version })).status).toBe(409);
     expect((await send(`pallets/${p.id}/move`, { to: 7, expectedVersion: locked.version })).status).toBe(409);
     expect((await send(`pallets/${p.id}/damage`, { note: '', expectedVersion: locked.version })).status).toBe(409);
     expect((await send('counts', { placeId: p.placeId })).status).toBe(409);
@@ -47,7 +47,7 @@ describe('cycle counts', () => {
     await consistent();
   });
   it('correct a small difference and record why', async () => {
-    const [target] = await stored('WH-01', 'Carton'), { p, last, c } = await count(target!.id), units = p.units - countTolerance(p.units), before = await line('WH-01', p.skuId);
+    const [target] = await stored('WH-01', 'Cola'), { p, last, c } = await count(target!.id), units = p.units - countTolerance(p.units), before = await line('WH-01', p.skuId);
     await workSince(last, only(p.id, { units }));
     expect(await get(`counts/${c.id}`)).toMatchObject({ outcome: 'adjusted' });
     expect((await pallet(p.id)).units).toBe(units);
@@ -55,7 +55,7 @@ describe('cycle counts', () => {
     expect((await get<MovementDto[]>(`movements?siteId=WH-01&palletId=${p.id}`))[0]).toMatchObject({ kind: 'adjust', unitDelta: units - p.units, reason: `Counted, ${c.id}` });
   });
   it('ask for a second count and a manager when the difference is large', async () => {
-    const [target] = await stored('WH-02', 'LED'), { p, last, c } = await count(target!.id), units = Math.floor(p.units / 2);
+    const [target] = await stored('WH-02', 'Rice'), { p, last, c } = await count(target!.id), units = Math.floor(p.units / 2);
     let seen = 0;
     await workSince(last, (t) => (t.palletId === p.id ? (seen++ ? { skip: true } : { units }) : undefined));
     const hidden = await get<CountDto>(`counts/${c.id}`);
@@ -73,7 +73,7 @@ describe('cycle counts', () => {
     await consistent();
   });
   it('count again when the manager does not believe it, and free the position when nothing is there', async () => {
-    const [target] = await stored('WH-02', 'LED'), { p, last, c } = await count(target!.id), before = await line('WH-02', p.skuId);
+    const [target] = await stored('WH-02', 'Rice'), { p, last, c } = await count(target!.id), before = await line('WH-02', p.skuId);
     await workSince(last, only(p.id, { units: 0 }));
     const next = await lastCommand(), again = (await send(`counts/${c.id}/decide`, { approve: false, expectedVersion: (await get<CountDto>(`counts/${c.id}`)).version })).body as CountDto;
     expect(again.id).not.toBe(c.id);
@@ -84,7 +84,7 @@ describe('cycle counts', () => {
     await consistent();
   });
   it('do not pile up when no manager is there', async () => {
-    const targets = (await stored('WH-05', 'Servo')).slice(0, 6), ids: string[] = [];
+    const targets = (await stored('WH-05', 'Rice')).slice(0, 6), ids: string[] = [];
     for (const t of targets) ids.push(((await send('counts', { placeId: t.placeId })).body as CountDto).id);
     const wrong = new Set(targets.map((t) => t.id));
     await h.settle('WH-05', (t) => (wrong.has(t.palletId) ? { units: 1 } : undefined));
@@ -105,7 +105,7 @@ describe('cycle counts', () => {
 
 describe('damage and quarantine', () => {
   it('takes a reported pallet out of stock at once, then a manager writes it off', async () => {
-    const p = (await stored('WH-01', 'Tape'))[0]!, before = await line('WH-01', p.skuId), last = await lastCommand();
+    const p = (await stored('WH-01', 'Pasta'))[0]!, before = await line('WH-01', p.skuId), last = await lastCommand();
     expect((await send(`pallets/${p.id}/damage`, { note: 'Wrap torn', expectedVersion: p.version }, operator)).body).toMatchObject({ status: 'blocked', hold: { reason: 'damaged', note: 'Wrap torn' } });
     expect((await line('WH-01', p.skuId)).pallets).toBe(before.pallets - 1);
     await workSince(last);
@@ -119,7 +119,7 @@ describe('damage and quarantine', () => {
     await consistent();
   });
   it('releases a pallet that turns out to be fine', async () => {
-    const p = (await stored('WH-01', 'Tape'))[0]!, before = await line('WH-01', p.skuId), last = await lastCommand();
+    const p = (await stored('WH-01', 'Pasta'))[0]!, before = await line('WH-01', p.skuId), last = await lastCommand();
     await send(`pallets/${p.id}/damage`, { note: '', expectedVersion: p.version }, operator);
     await workSince(last);
     const next = await lastCommand();
@@ -164,7 +164,7 @@ describe('expiry', () => {
     await h.database.db.execute(sql`update inventory.pallets set expires_at = now() + interval '1 hour' where id = (select id from inventory.pallets where site_id = 'WH-03' and sku_id = 'MLK-1L' and status = 'stored' order by expires_at limit 1)`);
     for (const truckId of ['TRK-2108', 'TRK-2115', 'TRK-2122', 'TRK-2129', 'TRK-2136']) {
       const left = await rows<{ sku_id: string; expires_at: string | null; id: string }>(sql`select id, sku_id, expires_at from inventory.pallets where site_id = 'WH-03' and status = 'stored' and not counting`);
-      const order = await h.device({ type: 'order.received', truckId, carrier: 'T', customer: 'C', originSiteId: 'WH-03', destSiteId: null, origin: 'x', destination: 'y', pallets: 3, dueAt: new Date(Date.now() + 36e5).toISOString() });
+      const order = await h.device({ type: 'order.received', truckId, hall: 'C', carrier: 'T', customer: 'C', originSiteId: 'WH-03', destSiteId: null, origin: 'x', destination: 'y', pallets: 3, dueAt: new Date(Date.now() + 36e5).toISOString() });
       const accepted = order.commands.map((c) => c.body).find((c) => c.type === 'order.accepted') as { shipmentId: string };
       for (const chosen of await rows<{ sku_id: string; expires_at: string | null }>(sql`select sku_id, expires_at from inventory.pallets where shipment_id = ${accepted.shipmentId} and sku_id <> 'MIX'`)) {
         if (!chosen.expires_at) continue;
@@ -181,12 +181,12 @@ describe('expiry', () => {
 
 describe('loose cases', () => {
   const faces = async (siteId: string) => (await interior(siteId)).places.filter((p) => p.face);
-  it('are picked from faces on the ground floor, two per product', async () => {
+  it('are picked from faces on the ground floor, more of them for products that sell fast', async () => {
     for (const siteId of ['WH-01', 'WH-02', 'WH-03', 'WH-04', 'WH-05']) {
-      const { aisles } = await interior(siteId), all = await faces(siteId);
+      const { aisles, skus } = await interior(siteId), all = await faces(siteId);
       expect(all.length).toBeGreaterThan(4);
       for (const f of all) { const at = parsePlace(f.id); expect(at.kind === 'rack' && at.level === 1 && aisles.find((a) => a.letter === at.aisle)!.picks).toBe(true); }
-      expect(all.length).toBe(new Set(all.map((f) => f.face)).size * FACES_PER_PRODUCT);
+      for (const id of new Set(all.map((f) => f.face))) expect(all.filter((f) => f.face === id)).toHaveLength(PICK_FACES[skus.find((x) => x.id === id)!.speed]);
     }
   });
   it('leave the open pallet, join a mixed pallet, and are loaded with the rest', async () => {
@@ -224,7 +224,7 @@ describe('loose cases', () => {
     await consistent();
   });
   it('are never putaway positions, and follow the aisle set-up', async () => {
-    const all = await faces('WH-05'), p = (await stored('WH-05', 'Servo'))[0]!, taken = new Set(all.map((f) => f.id));
+    const all = await faces('WH-05'), p = (await stored('WH-05', 'Rice'))[0]!, taken = new Set(all.map((f) => f.id));
     expect((await get<{ id: string }[]>(`pallets/${p.id}/places`)).some((s) => taken.has(s.id))).toBe(false);
     const a = (await get<AisleDto[]>('aisles')).find((x) => x.siteId === 'WH-05' && x.picks && x.area === 'dry')!;
     const body = (x: AisleDto, picks: boolean) => ({ area: x.area, speed: x.speed, levels: x.levels, status: x.status, picks, expectedVersion: x.version });
@@ -232,7 +232,8 @@ describe('loose cases', () => {
     expect((await faces('WH-05')).some((f: PlaceDto) => f.id.startsWith(a.id))).toBe(false);
     expect(await rows(sql`select id from inventory.pallets where site_id = 'WH-05' and status = 'picking' and place_id like ${`${a.id}%`}`)).toEqual([]);
     await send(`aisles/${a.id}`, body(off, true), manager, 'PUT');
-    expect((await faces('WH-05')).some((f) => f.id.startsWith(a.id))).toBe(true);
+    // What lost its positions got new ones in other aisles, and keeps them.
+    expect(new Set((await faces('WH-05')).map((f) => f.face))).toEqual(new Set(all.map((f) => f.face)));
     await consistent();
   });
 });
@@ -246,7 +247,7 @@ describe('the new incidents and access', () => {
     expect(commands.some((x) => x.body.type === 'demo.disturb' && x.body.palletId === c.palletId)).toBe(true);
   });
   it('refuse viewers and people from other sites', async () => {
-    const viewer = await h.login('viewer'), p = (await stored('WH-05', 'Battery'))[0]!, mine = (await stored('WH-01', 'Carton'))[0]!;
+    const viewer = await h.login('viewer'), p = (await stored('WH-05', 'Rice'))[0]!, mine = (await stored('WH-01', 'Cola'))[0]!;
     expect((await send('counts', { placeId: mine.placeId }, viewer)).status).toBe(403);
     expect((await send(`pallets/${mine.id}/damage`, { note: '', expectedVersion: mine.version }, viewer)).status).toBe(403);
     expect((await send('counts', { placeId: p.placeId }, operator)).status).toBe(403);

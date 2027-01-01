@@ -3,8 +3,8 @@ import { ApiTags } from '@nestjs/swagger';
 import { and, asc, count, desc, eq, gt, gte, ilike, inArray, isNotNull, isNull, lt, lte, ne, notInArray, or, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import {
-  AREA_INFO, InteriorDto, minDaysLeft, MIXED, MovementDto, MovePalletBody, PalletDto, parsePlace, placeName, PutawayBody, SkuDto, StockLineDto, Suggestion, yardId,
-  type Area, type CaseLine, type HoldReason, type ShipmentDto, type Speed, type Spot, type TaskDto, type TaskStop, type UserDto,
+  AREA_INFO, InteriorDto, MIXED, MovementDto, MovePalletBody, PalletDto, parsePlace, placeName, PutawayBody, siteLayout, SkuDto, StockLineDto, Suggestion, yardId,
+  type Area, type CaseLine, type HoldReason, type ShipmentDto, type Speed, type Spot, type TaskDto, type TaskStop, type Traits, type UserDto,
 } from '@warehoused/contracts';
 import { Clock } from '../../platform/clock.js';
 import { Commands } from '../../platform/commands.js';
@@ -18,11 +18,13 @@ import { ledger, pallets, skus, stockRules } from './schema.js';
 const ON_HAND = ['received', 'stored', 'reserved', 'ready', 'staged', 'moving', 'picking'] as const;
 /** Yard days between counts of the same position. Fast movers go wrong more often. */
 const COUNT_DAYS: Record<Speed, number> = { fast: 5, medium: 10, slow: 20 };
-/** Every this many orders to customers also asks for loose cases. */
-const CASES_EVERY = 3;
+/** Every this many large orders also asks for goods from another area. */
+const ACROSS_EVERY = 5;
+/** Products on a mixed pallet. With half of an order's pallets mixed, four of five order lines are loose cases. */
+const LINES = 4;
 const DAY = 864e5;
-/** Positions kept free in every area, so a pallet coming back from the yard still finds one. */
-const SPARE = 3;
+/** Part of every area that is kept free, so that a pallet still finds a position that suits it. */
+const SPARE = 0.04;
 /** How many times over a line meets its minimum. */
 const cover = (l: StockLineDto) => l.pallets / Math.max(l.minPallets, 1);
 const numberOf = (id: string) => Number(id.slice(4));
@@ -44,7 +46,7 @@ export class InventoryService {
   private rows(tx: Tx) {
     return tx.select({ p: pallets, sku: skus.name, category: skus.category, look: skus.look, area: skus.area, speed: skus.speed }).from(pallets).innerJoin(skus, eq(skus.id, pallets.skuId)).$dynamic();
   }
-  private static dto = ({ p, ...sku }: { p: typeof pallets.$inferSelect; sku: string; category: string; look: string; area: string; speed: string }) => PalletDto.parse({ ...p, ...sku });
+  private static dto = ({ p, ...sku }: { p: typeof pallets.$inferSelect; sku: string; category: string; look: string; area: string; speed: string }) => PalletDto.parse({ ...p, ...sku, area: p.area ?? sku.area });
 
   async get(id: string, tx: Tx = this.database.db) {
     const [row] = await this.rows(tx).where(eq(pallets.id, id));
@@ -53,6 +55,13 @@ export class InventoryService {
   }
   async forShipment(tx: Tx, shipmentId: string) {
     return (await this.rows(tx).where(eq(pallets.shipmentId, shipmentId)).orderBy(asc(pallets.id))).map(InventoryService.dto);
+  }
+  /** What is known about goods that may not stand near each other. */
+  private async traits(tx: Tx) { return new Map((await tx.select({ id: skus.id, allergens: skus.allergens, odour: skus.odour }).from(skus)).map((s): [string, Traits] => [s.id, s])); }
+  /** Rack positions for a pallet, best first. */
+  async positions(tx: Tx, p: PalletDto, busy?: ReadonlyMap<string, number>) {
+    const traits = await this.traits(tx);
+    return this.storage.suggest(tx, p.siteId!, { ...p, ...traits.get(p.skuId)! }, p.placeId, traits, busy);
   }
   /** The bay whose lanes hold most of a shipment's goods. */
   async stagedAt(tx: Tx, shipmentId: string) {
@@ -66,9 +75,9 @@ export class InventoryService {
   /** Pallets that are not simply standing in a rack, plus those belonging to open shipments. */
   async visible(openShipments: string[]) {
     const open = openShipments.length ? inArray(pallets.shipmentId, openShipments) : undefined;
-    return (await this.rows(this.database.db).where(or(inArray(pallets.status, ['received', 'ready', 'staged', 'moving', 'blocked', 'quarantine']), open))).map(InventoryService.dto);
+    return (await this.rows(this.database.db).where(or(inArray(pallets.status, ['received', 'packing', 'ready', 'staged', 'moving', 'blocked', 'quarantine']), open))).map(InventoryService.dto);
   }
-  async skus(tx: Tx = this.database.db) { return (await tx.select().from(skus).orderBy(asc(skus.name))).map((s) => SkuDto.parse(s)); }
+  async skus(tx: Tx = this.database.db) { return (await tx.select().from(skus).orderBy(asc(skus.name))).map((s) => SkuDto.parse({ ...s, caseKg: s.unitKg })); }
 
   private async update(tx: Tx, id: string, patch: Partial<typeof pallets.$inferInsert>) {
     await tx.update(pallets).set({ ...patch, version: sql`${pallets.version} + 1` }).where(eq(pallets.id, id));
@@ -90,16 +99,16 @@ export class InventoryService {
   // ---------------------------------------------------------- orders
   /** Free positions per area that nothing is already heading for. */
   private async room(tx: Tx, siteId: string) {
-    const space = new Map((await this.storage.space(tx, siteId)).map((s) => [s.area, s.free]));
+    const space = new Map((await this.storage.space(tx, siteId)).map((s) => [s.area, s.free - Math.max(3, Math.ceil(s.total * SPARE))]));
     const coming = await tx.select({ area: skus.area, n: count() }).from(pallets).innerJoin(skus, eq(skus.id, pallets.skuId)).where(eq(pallets.boundFor, siteId)).groupBy(skus.area);
-    return (area: Area) => (space.get(area) ?? 0) - (coming.find((c) => c.area === area)?.n ?? 0) - SPARE;
+    return (area: Area) => (space.get(area) ?? 0) - (coming.find((c) => c.area === area)?.n ?? 0);
   }
   private async allocate(tx: Tx, s: ShipmentDto) {
     let chosen: { id: string; weightKg: number }[] = [];
-    const mixed = s.originSiteId && !s.destSiteId && s.pallets > 3 && numberOf(s.id) % CASES_EVERY === 0 ? await this.mixedPallet(tx, s) : null;
-    const full = s.pallets - (mixed ? 1 : 0);
+    const mixed = s.originSiteId && !s.destSiteId ? await this.mixedPallets(tx, s) : [];
+    const full = s.pallets - mixed.length, area = siteLayout((s.originSiteId ?? s.destSiteId)!).halls.find((h) => h.code === s.hall)!.area;
     const room = s.destSiteId ? await this.room(tx, s.destSiteId) : null;
-    const fits = (l: StockLineDto) => !room || room(l.area) >= s.pallets;
+    const fits = (l: StockLineDto) => l.area === area && (!room || room(l.area) >= s.pallets);
     if (s.originSiteId) {
       // Ship what this site holds most of, relative to its minimum, if the other end can store it.
       const closed = await this.storage.closedAisles(tx, s.originSiteId);
@@ -108,7 +117,7 @@ export class InventoryService {
       for (const [i, line] of mix.entries()) {
         const want = i === mix.length - 1 ? full - chosen.length : Math.ceil(full / 2);
         chosen.push(...await tx.select({ id: pallets.id, weightKg: pallets.weightKg }).from(pallets)
-          .where(and(eq(pallets.siteId, s.originSiteId), eq(pallets.skuId, line.skuId), this.usable(closed, life.get(line.skuId)!)))
+          .where(and(eq(pallets.siteId, s.originSiteId), eq(pallets.skuId, line.skuId), this.usable(closed, life.get(line.skuId)!), eq(pallets.units, sql`(select units_per_pallet from inventory.skus k where k.id = ${line.skuId})`)))
           .orderBy(...FIRST_OUT).limit(want));
       }
       if (chosen.length) await tx.update(pallets).set({ status: 'reserved', shipmentId: s.id, boundFor: s.destSiteId, version: sql`${pallets.version} + 1` }).where(inArray(pallets.id, chosen.map((c) => c.id)));
@@ -128,17 +137,17 @@ export class InventoryService {
       }
     }
     chosen = chosen.slice(0, full);
-    if (mixed && !chosen.length) await tx.delete(pallets).where(eq(pallets.id, mixed.id));
-    else if (mixed) {
-      await emit(tx, 'task.requested.v1', { task: { siteId: s.originSiteId!, kind: 'case', palletId: mixed.id, shipmentId: s.id, from: { type: 'place', placeId: mixed.start }, to: null, look: 'carton', units: mixed.units } });
-      await changed(tx, 'pallet', await this.get(mixed.id, tx));
+    for (const m of mixed) {
+      await emit(tx, 'task.requested.v1', { task: { siteId: s.originSiteId!, kind: 'case', palletId: m.id, shipmentId: s.id, from: { type: 'place', placeId: m.start }, to: null, look: 'carton', units: m.units }, more: true });
+      await changed(tx, 'pallet', await this.get(m.id, tx));
     }
+    if (mixed.length) await emit(tx, 'work.ready.v1', { siteId: s.originSiteId! });
     for (const c of chosen) {
       const p = await this.get(c.id, tx);
       await changed(tx, 'pallet', p);
       if (s.originSiteId) await emit(tx, 'task.requested.v1', { task: { siteId: s.originSiteId, kind: 'pick', palletId: p.id, shipmentId: s.id, from: { type: 'place', placeId: p.placeId! }, to: null, look: p.look, units: p.units } });
     }
-    await emit(tx, 'shipment.allocated.v1', { shipmentId: s.id, truckId: s.truckId, pallets: chosen.length + (mixed && chosen.length ? 1 : 0), weightKg: chosen.reduce((n, c) => n + c.weightKg, 0) + (chosen.length ? mixed?.weightKg ?? 0 : 0) });
+    await emit(tx, 'shipment.allocated.v1', { shipmentId: s.id, truckId: s.truckId, pallets: chosen.length + mixed.length, weightKg: [...chosen, ...mixed].reduce((n, c) => n + c.weightKg, 0) });
   }
 
   // ---------------------------------------------------------- physical work
@@ -152,6 +161,7 @@ export class InventoryService {
   private async complete(tx: Tx, { task, actor, missing }: DomainEvents['task.completed.v1']) {
     if (task.kind === 'check' || task.kind === 'count') return;
     if (task.kind === 'case') return this.casesPicked(tx, task, actor);
+    if (task.kind === 'wrap') return this.wrapped(tx, task.palletId);
     const at = this.clock.now(), p = await this.get(task.palletId, tx), target = task.to?.type === 'place' ? task.to.placeId : null, from = p.placeId ?? '';
     if (missing) {
       await this.storage.release(tx, p.id);
@@ -306,25 +316,31 @@ export class InventoryService {
   }
 
   // ---------------------------------------------------------- loose cases
-  private async shelfLife(tx: Tx) { return new Map((await tx.select().from(skus)).map((s) => [s.id, s.shelfDays])); }
+  private async shelfLife(tx: Tx) { return new Map((await tx.select().from(skus)).map((s) => [s.id, s.minDays])); }
   /** Pallets that may be planned: standing in an open aisle, not being counted, and fresh enough to sell. */
-  private usable(closed: string[], shelfDays: number | null, status: PalletDto['status'] = 'stored') {
-    const until = new Date(this.clock.ms() + minDaysLeft(shelfDays) * DAY).toISOString();
+  private usable(closed: string[], minDays: number, status: PalletDto['status'] = 'stored') {
+    const until = new Date(this.clock.ms() + minDays * DAY).toISOString();
     return and(eq(pallets.status, status), eq(pallets.counting, false), or(isNull(pallets.expiresAt), gt(pallets.expiresAt, until)), ...outside(closed));
   }
-  /** Starts a mixed pallet for an order: two or three products, a few cases of each. */
-  private async mixedPallet(tx: Tx, s: ShipmentDto) {
-    const siteId = s.originSiteId!, faces = await this.storage.faces(tx, siteId), names = new Map((await tx.select().from(skus)).map((x) => [x.id, x]));
-    const products = [...new Set(faces.map((f) => f.face!))].sort(), n = numberOf(s.id);
-    if (products.length < 2) return null;
-    const lines = Array.from({ length: Math.min(products.length, 2 + (n % 2)) }, (_, i): CaseLine => {
-      const sku = names.get(products[(Math.floor(n / CASES_EVERY) + i * 2 + (i && products.length % 2 === 0 ? 1 : 0)) % products.length]!)!;
-      return { skuId: sku.id, sku: sku.name, units: Math.max(1, Math.round(sku.unitsPerPallet * (0.06 + 0.04 * ((n + i) % 4)))), lot: null };
-    }).filter((l, i, all) => all.findIndex((x) => x.skuId === l.skuId) === i);
-    const res = await tx.execute(sql`select nextval('inventory.pallet_number') as n`) as unknown as { rows: { n: string }[] };
-    const id = `PAL-${res.rows[0]!.n}`, units = lines.reduce((t, l) => t + l.units, 0), weightKg = Math.round(lines.reduce((t, l) => t + l.units * names.get(l.skuId)!.unitKg, 0));
-    await tx.insert(pallets).values({ id, siteId, skuId: MIXED, units, weightKg, lot: s.id, status: 'reserved', location: 'Waiting to be picked', shipmentId: s.id, contents: lines });
-    return { id, units, weightKg, start: faces.find((f) => f.face === lines[0]!.skuId)!.id };
+  /** Starts the mixed pallets of an order: half of its pallets, each with a few cases of several products. */
+  private async mixedPallets(tx: Tx, s: ShipmentDto) {
+    const siteId = s.originSiteId!, site = siteLayout(siteId), n = numberOf(s.id), own = site.halls.find((h) => h.code === s.hall)!, catalog = (await tx.select().from(skus)).filter((x) => x.id !== MIXED);
+    const names = new Map(catalog.map((x) => [x.id, x])), faces = (await this.storage.faces(tx, siteId)).filter((f) => names.has(f.face!)), out: { id: string; units: number; weightKg: number; start: string }[] = [];
+    for (let k = 0; k < Math.ceil(s.pallets / 2); k++) {
+      // Some large orders want goods from another area. Those go on a pallet of their own.
+      const other = k === 1 && n % ACROSS_EVERY === 0 ? site.halls[(site.halls.indexOf(own) + 1 + (n % 2)) % site.halls.length]! : own, hall = other.area === own.area ? own : other;
+      const products = [...new Set(faces.filter((f) => names.get(f.face!)!.area === hall.area).map((f) => f.face!))].sort();
+      if (products.length < 2) continue;
+      const start = n * 7 + k * 11, lines = Array.from({ length: Math.min(products.length, LINES - 1 + ((n + k) % 3)) }, (_, i): CaseLine => {
+        const sku = names.get(products[(start + i * (1 + (n % 3) * 2)) % products.length]!)!;
+        return { skuId: sku.id, sku: sku.name, units: Math.max(1, Math.round(sku.unitsPerPallet * (0.04 + 0.03 * ((n + i + k) % 4)))), lot: null };
+      }).filter((l, i, all) => all.findIndex((x) => x.skuId === l.skuId) === i);
+      const res = await tx.execute(sql`select nextval('inventory.pallet_number') as n`) as unknown as { rows: { n: string }[] };
+      const id = `PAL-${res.rows[0]!.n}`, units = lines.reduce((t, l) => t + l.units, 0), weightKg = Math.round(lines.reduce((t, l) => t + l.units * names.get(l.skuId)!.unitKg, 0));
+      await tx.insert(pallets).values({ id, siteId, skuId: MIXED, area: hall.area, units, weightKg, lot: s.id, status: 'reserved', location: 'Waiting to be picked', shipmentId: s.id, contents: lines });
+      out.push({ id, units, weightKg, start: faces.find((f) => f.face === lines[0]!.skuId)!.id });
+    }
+    return out;
   }
   /** Decides which pick faces the cases come from. Null while a face has to be refilled first. */
   async planCases(tx: Tx, pallet: PalletDto): Promise<TaskStop[] | null> {
@@ -363,9 +379,14 @@ export class InventoryService {
       await emit(tx, 'face.changed.v1', { siteId: task.siteId, skuId: s.skuId, urgent: false });
     }
     await this.storage.arrive(tx, target, task.palletId);
-    const done = await this.update(tx, task.palletId, { status: 'ready', contents: lines, units: lines.reduce((n, l) => n + l.units, 0), weightKg: Math.round(weightKg), placeId: target, location: placeName(target) });
+    const done = await this.update(tx, task.palletId, { status: 'packing', contents: lines, units: lines.reduce((n, l) => n + l.units, 0), weightKg: Math.round(weightKg), placeId: target, location: `${placeName(target)}, waiting to be wrapped` });
     await this.record(tx, done, task.siteId, { kind: 'pick', from: 'Pick faces', to: target, reason: `Picked for ${task.shipmentId}`, actor });
-    if ((await this.forShipment(tx, task.shipmentId!)).every((x) => x.status === 'ready')) await emit(tx, 'shipment.staged.v1', { shipmentId: task.shipmentId! });
+    await emit(tx, 'task.requested.v1', { task: { siteId: task.siteId, kind: 'wrap', palletId: task.palletId, shipmentId: task.shipmentId!, from: task.to!, to: null, look: task.look, units: done.units } });
+  }
+  private async wrapped(tx: Tx, id: string) {
+    const p = await this.get(id, tx);
+    await this.update(tx, id, { status: 'ready', location: placeName(p.placeId!) });
+    if ((await this.forShipment(tx, p.shipmentId!)).every((x) => x.status === 'ready')) await emit(tx, 'shipment.staged.v1', { shipmentId: p.shipmentId! });
   }
   private async reserveStock(tx: Tx, siteId: string, skuId: string) {
     const life = await this.shelfLife(tx);
@@ -378,7 +399,7 @@ export class InventoryService {
     if (!free || faces.some((f) => f.status === 'reserved')) return;
     const [sku] = await tx.select().from(skus).where(eq(skus.id, skuId));
     const [open] = await tx.select({ n: sql<number>`coalesce(sum(${pallets.units}), 0)::int` }).from(pallets).where(and(eq(pallets.siteId, siteId), eq(pallets.skuId, skuId), eq(pallets.status, 'picking')));
-    if (!urgent && open!.n >= sku!.unitsPerPallet * REFILL_BELOW) return;
+    if (!urgent && open!.n >= sku!.unitsPerPallet * Math.max(REFILL_BELOW, faces.length - 1 - (1 - REFILL_BELOW))) return;
     const id = await this.reserveStock(tx, siteId, skuId);
     if (!id) return emit(tx, 'face.low.v1', { siteId, skuId, sku: sku!.name, low: true });
     const p = await this.get(id, tx);
@@ -388,8 +409,8 @@ export class InventoryService {
   }
   /** Follows a change to the pick aisles: opened pallets elsewhere become normal stock, new faces get products. */
   private async setFaces(tx: Tx, siteId: string) {
-    const goods = await tx.select({ skuId: skus.id, area: skus.area }).from(stockRules).innerJoin(skus, eq(skus.id, stockRules.skuId)).where(and(eq(stockRules.siteId, siteId), ne(skus.speed, 'slow'))).orderBy(asc(skus.id));
-    await this.storage.assignFaces(tx, siteId, goods);
+    const goods = await tx.select({ skuId: skus.id, area: skus.area, speed: skus.speed, allergens: skus.allergens, odour: skus.odour, kg: sql<number>`${skus.unitKg} * ${skus.unitsPerPallet}` }).from(stockRules).innerJoin(skus, eq(skus.id, stockRules.skuId)).where(eq(stockRules.siteId, siteId)).orderBy(asc(skus.id));
+    await this.storage.assignFaces(tx, siteId, goods, await this.traits(tx));
     const faces = (await this.storage.faces(tx, siteId)).map((f) => f.id);
     const loose = await tx.select({ id: pallets.id }).from(pallets).where(and(eq(pallets.siteId, siteId), eq(pallets.status, 'picking'), faces.length ? notInArray(pallets.placeId, faces) : undefined));
     for (const p of loose) await this.update(tx, p.id, { status: 'stored' });
@@ -408,14 +429,14 @@ export class InventoryService {
     if (to !== 'storage') await this.storage.reserve(tx, yardId(pallet.siteId, to), pallet);
     const kind = pallet.status === 'stored' ? 'pick' : 'move';
     const dest: Spot | null = kind === 'move' && to !== 'storage' ? { type: 'place', placeId: yardId(pallet.siteId, to) } : null;
-    const saved = await this.update(tx, id, { status: 'moving', slot: to === 'storage' ? null : to, location: 'Waiting for a forklift' });
+    const saved = await this.update(tx, id, { status: 'moving', slot: to === 'storage' ? null : to, location: 'Waiting to be moved' });
     await emit(tx, 'task.requested.v1', { task: { siteId: pallet.siteId, kind, palletId: id, from: { type: 'place', placeId: pallet.placeId! }, to: dest, look: pallet.look, units: pallet.units } });
     return saved;
   }
   async suggestPlaces(tx: Tx, id: string) {
     const p = await this.get(id, tx);
     if (!p.siteId || !['received', 'stored'].includes(p.status)) return [];
-    return (await this.storage.suggest(tx, p.siteId, p, p.placeId)).slice(0, 5);
+    return (await this.positions(tx, p)).slice(0, 5);
   }
   /** Chooses the rack position by hand, for a pallet waiting in a lane or already in the racks. */
   async choosePlace(tx: Tx, id: string, placeId: string, expectedVersion: number) {
@@ -423,8 +444,8 @@ export class InventoryService {
     assertVersion(p, expectedVersion);
     if (!p.siteId || !['received', 'stored'].includes(p.status)) throw conflict(`${id} cannot be moved right now`);
     if (p.counting) throw conflict(`${id} is being counted. Move it in a moment`);
-    const ok = (await this.storage.suggest(tx, p.siteId, p, p.placeId)).some((s) => s.id === placeId);
-    if (!ok) throw conflict(`${id} cannot go there: it needs a free position in an open ${AREA_INFO[p.area].name.toLowerCase()} aisle that can carry ${p.weightKg} kg`);
+    const ok = (await this.positions(tx, p)).some((s) => s.id === placeId);
+    if (!ok) throw conflict(`${id} cannot go there: it needs a free position in an open ${AREA_INFO[p.area].name.toLowerCase()} aisle that can carry ${p.weightKg} kg, away from goods it may not stand near`);
     await this.storage.release(tx, id, 'rack');
     await this.storage.reserve(tx, placeId, p);
     if (p.status === 'received') return this.update(tx, id, { location: `${placeName(p.placeId!)}, going to ${placeName(placeId)}` });

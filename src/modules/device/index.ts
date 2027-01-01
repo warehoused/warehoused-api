@@ -4,7 +4,7 @@ import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { asc, eq, gt, lte, sql } from 'drizzle-orm';
 import type { z } from 'zod';
 import {
-  CONTRACT_VERSION, DeviceBootstrap, DeviceEventBatch, DeviceEventReply, TelemetryBatch, type DeviceCommand, type DeviceEvent, type Position, type Route as RouteLine,
+  CONTRACT_VERSION, SITE_LAYOUTS, DeviceBootstrap, DeviceEventBatch, DeviceEventReply, TelemetryBatch, type DeviceCommand, type DeviceEvent, type Position, type Route as RouteLine,
 } from '@warehoused/contracts';
 import { Clock } from '../../platform/clock.js';
 import { DB, type Database, type Tx } from '../../platform/db.js';
@@ -120,7 +120,7 @@ export class DeviceService implements OnApplicationBootstrap, OnApplicationShutd
   }
   private async checkBatteries(positions: Position[]) {
     for (const p of positions) {
-      if (p.kind !== 'forklift' || p.b === undefined) continue;
+      if (p.kind === 'truck' || p.b === undefined) continue;
       const low = this.low.has(p.id) ? p.b < LOW_BATTERY + 15 : p.b < LOW_BATTERY;
       if (low === this.low.has(p.id)) continue;
       if (low) this.low.add(p.id); else this.low.delete(p.id);
@@ -176,7 +176,7 @@ export class DeviceService implements OnApplicationBootstrap, OnApplicationShutd
       const [last] = await this.database.db.select({ id: sql<number>`coalesce(max(${commands.id}), 0)::int` }).from(commands);
       return {
         contractVersion: CONTRACT_VERSION, clock: this.clock.now(), speed: this.speed, paused: this.paused, lastCommandId: last?.id ?? 0,
-        trucks: await this.fleet.trucks(), forklifts: await this.fleet.forklifts(), visits: await this.yard.openVisits(),
+        layouts: [...SITE_LAYOUTS], trucks: await this.fleet.trucks(), forklifts: await this.fleet.forklifts(), visits: await this.yard.openVisits(),
         tasks: await this.fleet.openTasks(), shipments: await this.shipments.open(), positions: this.positions.all(), telemetrySeq: await this.seqOf(device),
       };
     });

@@ -12,6 +12,12 @@ export const skus = inventorySchema.table('skus', {
   speed: text('speed').$type<Speed>().notNull().default('medium'),
   unitsPerPallet: integer('units_per_pallet').notNull(),
   unitKg: doublePrecision('unit_kg').notNull(),
+  /** Consumer units in a case. `unitKg` is the weight of that case. */
+  unitsPerCase: integer('units_per_case').notNull().default(1),
+  /** Days a customer must still get. */
+  minDays: integer('min_days').notNull().default(0),
+  allergens: jsonb('allergens').$type<string[]>().notNull().default([]),
+  odour: text('odour').$type<'strong' | 'absorbs'>(),
   /** Days it keeps. Null for goods that do not expire. */
   shelfDays: integer('shelf_days'),
 });
@@ -36,6 +42,8 @@ export const pallets = inventorySchema.table('pallets', {
   promised: integer('promised').notNull().default(0),
   hold: jsonb('hold').$type<PalletDto['hold']>(),
   contents: jsonb('contents').$type<CaseLine[]>(),
+  /** Set for mixed pallets, which have no product to tell. */
+  area: text('area').$type<Area>(),
   status: text('status').$type<PalletDto['status']>().notNull(),
   /** The place it stands in, or stood in until it was picked up. */
   placeId: text('place_id'),

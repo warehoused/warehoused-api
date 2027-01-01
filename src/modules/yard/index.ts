@@ -3,7 +3,7 @@ import { Controller, Get, HttpCode, Inject, Injectable, Module, Param, Post } fr
 import { ApiTags } from '@nestjs/swagger';
 import { and, asc, eq, inArray, lte, ne, sql } from 'drizzle-orm';
 import { z } from 'zod';
-import { AssignDockBody, DockDto, dockId, SITE_LAYOUTS, Suggestion, VisitDto, YARD, type UserDto } from '@warehoused/contracts';
+import { AssignDockBody, DockDto, dockHall, dockId, docksOf, parseDockId, SITE_LAYOUTS, siteLayout, Suggestion, VisitDto, YARD, type UserDto } from '@warehoused/contracts';
 import { Clock } from '../../platform/clock.js';
 import { Commands } from '../../platform/commands.js';
 import { DB, type Database, type Tx } from '../../platform/db.js';
@@ -104,8 +104,8 @@ export class YardService {
   private async fill(tx: Tx, siteId: string) {
     const queue = await tx.select().from(visits).where(and(eq(visits.siteId, siteId), eq(visits.state, 'queued'))).orderBy(asc(visits.arrivedAt));
     for (const visit of queue.filter((v) => !v.held)) {
-      const [best] = suggestDocks(await this.siteDocks(tx, siteId), 0, visit.stageSlot, await this.goodsAt(tx, visit));
-      if (!best) break;
+      const [best] = suggestDocks(await this.siteDocks(tx, siteId), await this.hallOf(tx, visit), visit.stageSlot, await this.goodsAt(tx, visit));
+      if (!best) continue;
       await this.sendToDock(tx, visit, best.id);
     }
     const waiting = await tx.select().from(visits).where(and(eq(visits.siteId, siteId), eq(visits.state, 'queued'))).orderBy(asc(visits.arrivedAt));
@@ -139,6 +139,8 @@ export class YardService {
     if (visit.dockId === target) throw conflict(`${truckId} is already going to that dock`);
     const dock = (await this.siteDocks(tx, visit.siteId)).find((d) => d.id === target);
     if (!dock) throw notFound('Dock', target);
+    const hall = await this.hallOf(tx, visit), site = siteLayout(visit.siteId);
+    if (visit.purpose === 'unload' && dockHall(site, parseDockId(target).index).hall.code !== hall) throw conflict(`These are ${site.halls.find((h) => h.code === hall)!.area} goods, which come in through hall ${hall}`);
     if (dock.status !== 'available') throw conflict(`${dock.name} is ${dock.status}${dock.truckId ? ` by ${dock.truckId}` : ''}`);
     const saved = await this.sendToDock(tx, visit, target);
     await this.fill(tx, visit.siteId);
@@ -169,9 +171,10 @@ export class YardService {
   async waiting(tx: Tx, siteId: string) {
     return tx.select().from(visits).where(and(eq(visits.siteId, siteId), inArray(visits.state, ['queued']), eq(visits.held, false)));
   }
-  async suggest(truckId: string, idleForklifts: number) {
+  private async hallOf(tx: Tx, visit: { shipmentId: string; siteId: string }) { return (await this.shipments.get(tx, visit.shipmentId)).hall ?? siteLayout(visit.siteId).halls[0]!.code; }
+  async suggest(truckId: string) {
     const visit = await this.openVisit(truckId);
-    return suggestDocks((await this.docks()).filter((d) => d.siteId === visit.siteId), idleForklifts, visit.stageSlot, await this.goodsAt(this.database.db, visit));
+    return suggestDocks((await this.docks()).filter((d) => d.siteId === visit.siteId), await this.hallOf(this.database.db, visit), visit.stageSlot, await this.goodsAt(this.database.db, visit));
   }
   private async goodsAt(tx: Tx, visit: { purpose: string; shipmentId: string }) { return visit.purpose === 'load' ? this.inventory.stagedAt(tx, visit.shipmentId) : null; }
 }
@@ -188,7 +191,7 @@ class YardController {
   async suggest(@CurrentUser() user: UserDto, @Param('id') id: string) {
     const visit = await this.service.openVisit(id);
     assertSite(user, visit.siteId);
-    return this.service.suggest(id, 0);
+    return this.service.suggest(id);
   }
 
   @Post('trucks/:id/dock') @HttpCode(200) @Route('Send a waiting or approaching truck to a dock', 'operator', { body: AssignDockBody, returns: VisitDto, command: true })
@@ -202,6 +205,6 @@ class YardController {
 export class YardModule {}
 
 export async function seedYard(tx: Tx) {
-  await tx.insert(docks).values(SITE_LAYOUTS.flatMap((s) => Array.from({ length: s.docks }, (_, i) => ({ id: dockId(s.id, i), siteId: s.id, index: i, name: `Bay ${i + 1}` }))));
+  await tx.insert(docks).values(SITE_LAYOUTS.flatMap((s) => Array.from({ length: docksOf(s) }, (_, i) => ({ id: dockId(s.id, i), siteId: s.id, index: i, name: `Dock ${i + 1}` }))));
 }
 export { suggestDocks } from './suggest.js';

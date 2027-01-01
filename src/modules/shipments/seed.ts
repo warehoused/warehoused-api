@@ -3,7 +3,7 @@ import { shipments } from './schema.js';
 
 /** 60 days of delivered shipments, so on-time figures have real rows behind them. */
 export async function seedShipments(tx: Tx, now: number, siteIds: string[], rand: () => number) {
-  const customers = ['Alder & Finch', 'Brightwell Foods', 'Corvid Outdoor', 'Dunmore Retail', 'Elmgate Home', 'Fenwick Medical'];
+  const customers = ['Alder & Finch Grocers', 'Brightwell Foods', 'Corner Pantry', 'Dunmore Supermarkets', 'Elmgate Cafés', 'Fenwick Catering'];
   const cities = ['Bristol', 'Leeds', 'Norwich', 'Cardiff', 'Exeter', 'York'];
   const pick = <T>(a: T[]) => a[Math.floor(rand() * a.length)]!;
   const rows: (typeof shipments.$inferInsert)[] = [];

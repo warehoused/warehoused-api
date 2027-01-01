@@ -14,7 +14,7 @@ import { IdentityService, seedIdentity, type DemoCredentials } from './modules/i
 import { seedInventory } from './modules/inventory/index.js';
 import { ReceivingService } from './modules/receiving/index.js';
 import { seedShipments } from './modules/shipments/index.js';
-import { seedSites } from './modules/sites/index.js';
+import { seedSites, SitesService } from './modules/sites/index.js';
 import { seedStorage } from './modules/storage/index.js';
 import { seedYard, YardService } from './modules/yard/index.js';
 import { Clock } from './platform/clock.js';
@@ -51,7 +51,7 @@ export class DemoService implements OnApplicationBootstrap, OnApplicationShutdow
     @Inject(CONFIG) private readonly config: Config, @Inject(DB) private readonly database: Database, @Inject(UnitOfWork) private readonly uow: UnitOfWork, @Inject(Clock) private readonly clock: Clock,
     @Inject(IdentityService) private readonly identity: IdentityService, @Inject(AlertsService) private readonly alerts: AlertsService, @Inject(YardService) private readonly yard: YardService,
     @Inject(FleetService) private readonly fleet: FleetService, @Inject(DeviceService) private readonly device: DeviceService,
-    @Inject(ReceivingService) private readonly receiving: ReceivingService, @Inject(ControlService) private readonly control: ControlService,
+    @Inject(ReceivingService) private readonly receiving: ReceivingService, @Inject(ControlService) private readonly control: ControlService, @Inject(SitesService) private readonly sites: SitesService,
   ) {}
 
   async onApplicationBootstrap() {
@@ -71,9 +71,9 @@ export class DemoService implements OnApplicationBootstrap, OnApplicationShutdow
       this.credentials = await readFile(join(this.config.dataDir, 'demo-credentials.json'), 'utf8').then((text) => JSON.parse(text) as DemoCredentials, () => null);
       if (!this.credentials) this.log.warn('The demo accounts cannot be shown, because demo-credentials.json is missing');
     }
-    // Demo data from before pallet jacks existed has nobody to pick loose cases, so it is made anew. Accounts stay.
-    const placed = await this.database.db.execute(sql`select 1 from fleet.forklifts where kind = 'jack' limit 1`) as unknown as { rows: unknown[] };
-    if (seeded.rows.length && !placed.rows.length && this.config.demo) {
+    // Demo data from before buildings were stored describes places that no longer exist, so it is made anew. Accounts stay.
+    if (seeded.rows.length && !await this.sites.load()) {
+      if (!this.config.demo) throw new Error('This database has warehouses without a layout, which this version cannot use');
       await this.uow.run((tx) => this.reset(tx));
       this.log.log('Demo stock was rebuilt for this version. Accounts and passwords are unchanged');
     }
@@ -109,7 +109,7 @@ export class DemoService implements OnApplicationBootstrap, OnApplicationShutdow
     const now = Date.now();
     const rand = random(20260105);
     this.clock.set(new Date(now).toISOString());
-    await seedSites(tx);
+    await seedSites(tx, this.config.layouts);
     await seedYard(tx);
     await seedFleet(tx, rand);
     await seedStorage(tx, await seedInventory(tx, now, rand));
@@ -132,7 +132,7 @@ export class DemoService implements OnApplicationBootstrap, OnApplicationShutdow
   }
   /** Rebuilds the yard. Accounts, device keys and the audit log are kept. */
   async reset(tx: Tx) {
-    await tx.execute(sql`truncate sites.sites, yard.docks, yard.visits, fleet.trucks, fleet.forklifts, fleet.tasks, inventory.stock_rules, inventory.pallets, inventory.skus, inventory.ledger, storage.aisles, storage.places, receiving.receipts, control.counts, shipments.shipments, alerts.alerts`);
+    await tx.execute(sql`truncate sites.sites, yard.docks, yard.visits, fleet.trucks, fleet.forklifts, fleet.people, fleet.tasks, inventory.stock_rules, inventory.pallets, inventory.skus, inventory.ledger, storage.aisles, storage.places, receiving.receipts, control.counts, shipments.shipments, alerts.alerts`);
     await this.seed(tx);
     await this.device.resetState(tx, this.clock.now());
     await command(tx, { type: 'demo.reset' });

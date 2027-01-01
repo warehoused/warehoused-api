@@ -21,7 +21,8 @@ export interface DomainEvents {
   'visit.docked.v1': { visit: VisitDto };
   /** Every pallet of an outbound shipment waits in a lane. */
   'shipment.staged.v1': { shipmentId: string };
-  'task.requested.v1': { task: Pick<TaskDto, 'siteId' | 'kind' | 'palletId' | 'from' | 'to' | 'look' | 'units'> & { shipmentId?: string; priority?: number } };
+  'task.requested.v1': { task: Pick<TaskDto, 'siteId' | 'kind' | 'palletId' | 'from' | 'to' | 'look' | 'units'> & { shipmentId?: string; priority?: number };
+    /** More tasks follow that may go on the same trip. Nobody is sent until `work.ready`. */ more?: true };
   /** Something that held work up has changed, such as a refilled pick face. */
   'work.ready.v1': { siteId: string };
   /** `actor` is the equipment that did the work. */

@@ -1,15 +1,15 @@
-import { dockX, parkingPose, parseDockId, siteLayout, YARD, type ForkliftDto, type Suggestion } from '@warehoused/contracts';
+import { dockHall, dockX, homePose, parseDockId, siteLayout, YARD, type ForkliftDto, type Suggestion } from '@warehoused/contracts';
 
 export interface Whereabouts { x: number; z: number; battery: number }
 
-/** Ranks forklifts for work at a dock and says why. */
+/** Ranks the dock workers of a hall for work at a dock and says why. */
 export function suggestForklifts(forklifts: ForkliftDto[], dockId: string, where: (id: string) => Whereabouts | undefined): Suggestion[] {
   const { siteId, index } = parseDockId(dockId);
-  const site = siteLayout(siteId);
+  const site = siteLayout(siteId), { hall } = dockHall(site, index);
   const flip = site.flipped ? -1 : 1;
-  const scored = forklifts.filter((f) => f.siteId === siteId && f.kind === 'forklift' && f.status !== 'fault').map((f) => {
+  const scored = forklifts.filter((f) => f.siteId === siteId && f.hall === hall.code && f.kind === 'dock' && f.status !== 'fault').map((f) => {
     const seen = where(f.id);
-    const local = seen ? { x: (seen.x - site.center.x) * flip, z: (seen.z - site.center.z) * flip } : parkingPose(site, f.slot);
+    const local = seen ? { x: (seen.x - site.center.x) * flip, z: (seen.z - site.center.z) * flip } : homePose(hall, f.kind, f.slot);
     const distance = Math.hypot(local.x - dockX(site, index), local.z - YARD.dockWallZ);
     const battery = seen?.battery ?? 100;
     const reasons = [`${Math.round(distance)} m away`, `${Math.round(battery)}% battery`];

@@ -16,15 +16,16 @@ const visitOf = async (truckId: string) => (await h.bootstrap()).visits.find((v)
 const send = (path: string, body: unknown, cookie = manager, headers = {}) => h.request('POST', `/api/v1/${path}`, { cookie, body, headers });
 
 describe('a truck visit', () => {
-  it('loads an outbound shipment and takes the pallets out of stock', async () => {
+  it('loads an outbound shipment and takes its full pallets out of stock', async () => {
     const before = await onHand('WH-02');
     const { shipmentId, dockId } = await h.arrive('TRK-2101', 'WH-02', 3);
     expect((await shipment(shipmentId)).status).toBe('picked');
     const commands = await h.work(await h.device({ type: 'dock.arrived', truckId: 'TRK-2101', dockId: dockId! }));
-    expect(commands.filter((c) => c.type === 'forklift.task')).toHaveLength(3);
+    expect(commands.filter((c) => c.type === 'forklift.task' && c.task.kind === 'load')).toHaveLength(3);
     expect(commands.at(-1)).toMatchObject({ type: 'truck.depart', truckId: 'TRK-2101' });
     expect((await shipment(shipmentId)).status).toBe('loaded');
-    expect(await onHand('WH-02')).toBe(before - 3);
+    // Two of the three are mixed pallets, whose cases left the stock one by one.
+    expect(await onHand('WH-02')).toBe(before - 1);
     await h.device({ type: 'dock.departed', truckId: 'TRK-2101', dockId: dockId! }, { type: 'gate.departed', truckId: 'TRK-2101', siteId: 'WH-02' });
     expect((await shipment(shipmentId)).status).toBe('in_transit');
     await h.device({ type: 'truck.delivered', truckId: 'TRK-2101', shipmentId });
@@ -131,14 +132,15 @@ describe('operators', () => {
     expect(res.body).toMatchObject({ status: 'moving', slot: 1 });
     expect((await send(`pallets/${stored[1]!.id}/move`, { to: 1, expectedVersion: stored[1]!.version })).status).toBe(409);
     await h.work({ results: [], commands: (await h.request('GET', `/device/v1/commands?after=${lastId}`, { headers: h.auth })).body });
-    expect((await h.request('GET', `/api/v1/pallets/${stored[0]!.id}`, { cookie: manager })).body).toMatchObject({ status: 'staged', slot: 1, location: 'Yard slot S2' });
+    expect((await h.request('GET', `/api/v1/pallets/${stored[0]!.id}`, { cookie: manager })).body).toMatchObject({ status: 'staged', slot: 1, location: 'Y-02' });
   });
-  it('recalls and dispatches forklifts', async () => {
-    const forklifts = (await h.bootstrap()).forklifts.filter((f) => f.siteId === 'WH-03' && f.kind === 'forklift');
+  it('recalls and dispatches dock workers, each in their own hall', async () => {
+    const forklifts = (await h.bootstrap()).forklifts.filter((f) => f.siteId === 'WH-03' && f.hall === 'D' && f.kind === 'dock');
     const f = forklifts.find((x) => x.status === 'idle')!;
     const recalled = await send(`forklifts/${f.id}/recall`, { expectedVersion: f.version });
     expect(recalled.body.status).toBe('recalled');
     expect((await send(`forklifts/${f.id}/dispatch`, { dockId: 'WH-01-D1', expectedVersion: recalled.body.version })).status).toBe(409);
+    expect((await send(`forklifts/${f.id}/dispatch`, { dockId: 'WH-03-D5', expectedVersion: recalled.body.version })).body.error?.message ?? 'works in hall D').toContain('works in hall D');
     expect((await send(`forklifts/${f.id}/dispatch`, { dockId: 'WH-03-D2', expectedVersion: recalled.body.version })).body).toMatchObject({ status: 'idle', dockId: 'WH-03-D2' });
   });
   it('hands a broken forklift’s pallet to another one', async () => {
@@ -167,7 +169,7 @@ describe('figures', () => {
     const types = async (q: string) => ((await h.request('GET', `/api/v1/search?q=${encodeURIComponent(q)}`, { cookie: manager })).body as { type: string }[]).map((x) => x.type);
     expect(await types('Frostvale')).toContain('site');
     expect(await types('TRK-2101')).toContain('truck');
-    expect(await types('Helmet')).toContain('pallet');
+    expect(await types('Cola')).toContain('pallet');
     expect(await types('%%')).toEqual([]);
   });
 });

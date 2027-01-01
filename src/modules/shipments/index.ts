@@ -2,7 +2,7 @@ import { Controller, Get, HttpCode, Inject, Injectable, Module, Param, Patch } f
 import { ApiTags } from '@nestjs/swagger';
 import { and, desc, eq, gte, ilike, ne, or, sql } from 'drizzle-orm';
 import { z } from 'zod';
-import { HoldBody, ShipmentDto, type DeviceEvent, type ShipmentStatus, type UserDto } from '@warehoused/contracts';
+import { HoldBody, ShipmentDto, siteLayout, type DeviceEvent, type ShipmentStatus, type UserDto } from '@warehoused/contracts';
 import { Clock } from '../../platform/clock.js';
 import { Commands } from '../../platform/commands.js';
 import { DB, type Database, type Tx } from '../../platform/db.js';
@@ -65,10 +65,12 @@ export class ShipmentsService {
     if (!e.originSiteId && !e.destSiteId) throw new DomainError('invalid', 'An order needs one of our sites as origin or destination');
     if (e.originSiteId === e.destSiteId) throw new DomainError('invalid', 'Origin and destination are the same');
     if (await this.openForTruck(tx, e.truckId)) throw conflict(`${e.truckId} already has an open shipment`);
+    const site = siteLayout((e.originSiteId ?? e.destSiteId)!), hall = e.hall ?? site.halls[0]!.code;
+    if (!site.halls.some((h) => h.code === hall)) throw new DomainError('invalid', `${site.name} has no hall ${hall}`);
     const seq = await tx.execute(sql`select nextval('shipments.shipment_number') as n`) as unknown as { rows: { n: string }[] };
     const [row] = await tx.insert(shipments).values({
       id: `SHP-${seq.rows[0]!.n}`, customer: e.customer, carrier: e.carrier, truckId: e.truckId, originSiteId: e.originSiteId, destSiteId: e.destSiteId,
-      origin: e.origin, destination: e.destination, status: 'confirmed', pallets: e.pallets, dueAt: e.dueAt, confirmedAt: e.at,
+      origin: e.origin, destination: e.destination, hall, status: 'confirmed', pallets: e.pallets, dueAt: e.dueAt, confirmedAt: e.at,
     }).returning();
     await emit(tx, 'shipment.created.v1', { shipment: ShipmentDto.parse(row) });
   }
