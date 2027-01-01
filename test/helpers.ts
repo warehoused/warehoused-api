@@ -18,11 +18,18 @@ async function ownDatabase() {
   const admin = process.env.TEST_DATABASE_URL;
   if (!admin) return { url: null, drop: async () => undefined };
   const name = `test_${randomBytes(6).toString('hex')}`;
-  const run = async (sql: string) => { const c = new pg.Client(admin); await c.connect(); await c.query(sql); await c.end(); };
+  const run = async (sql: string) => { const c = new pg.Client(admin); await c.connect(); try { await c.query(sql); } finally { await c.end(); } };
   await run(`create database ${name}`);
   const url = new URL(admin);
   url.pathname = `/${name}`;
-  return { url: url.href, drop: () => run(`drop database ${name} with (force)`) };
+  // PostgreSQL may still be closing the last connections. Cutting them off would surface as an error in the test run.
+  const drop = async () => {
+    for (let tries = 0; ; tries++) {
+      try { return await run(`drop database ${name}`); } catch (err) { if (tries > 40 || (err as { code?: string }).code !== '55006') throw err; }
+      await new Promise((r) => setTimeout(r, 50));
+    }
+  };
+  return { url: url.href, drop };
 }
 
 export async function start(config: Partial<Config> = {}) {

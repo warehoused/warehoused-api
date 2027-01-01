@@ -1,3 +1,4 @@
+import { Logger } from '@nestjs/common';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { PGlite } from '@electric-sql/pglite';
@@ -22,6 +23,8 @@ export class Database {
     let database: Database;
     if (config.databaseUrl) {
       const pool = new pg.Pool({ connectionString: config.databaseUrl, max: 10 });
+      // A database restart cuts idle connections. The pool opens new ones, so that must not stop the API.
+      pool.on('error', (err) => new Logger('Database').warn(`Lost an idle connection: ${err.message}`));
       const db = drizzlePg(pool);
       await migratePg(db, { migrationsFolder });
       database = new Database(db as unknown as Tx, () => pool.end());
