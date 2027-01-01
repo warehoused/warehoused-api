@@ -84,10 +84,10 @@ describe('cycle counts', () => {
     await consistent();
   });
   it('do not pile up when no manager is there', async () => {
-    const targets = (await stored('WH-05', 'Servo')).slice(0, 6), last = await lastCommand(), ids: string[] = [];
+    const targets = (await stored('WH-05', 'Servo')).slice(0, 6), ids: string[] = [];
     for (const t of targets) ids.push(((await send('counts', { placeId: t.placeId })).body as CountDto).id);
     const wrong = new Set(targets.map((t) => t.id));
-    await workSince(last, (t) => (wrong.has(t.palletId) ? { units: 1 } : undefined));
+    await h.settle('WH-05', (t) => (wrong.has(t.palletId) ? { units: 1 } : undefined));
     expect((await Promise.all(ids.map((id) => get<CountDto>(`counts/${id}`)))).every((c) => c.status === 'review')).toBe(true);
     await h.device({ type: 'order.received', truckId: 'TRK-2255', carrier: 'T', customer: 'C', originSiteId: 'WH-04', destSiteId: null, origin: 'x', destination: 'y', pallets: 1, dueAt: new Date(Date.now() + 36e5).toISOString() });
     await h.app.get(DemoService).tick();
@@ -211,14 +211,14 @@ describe('loose cases', () => {
     await consistent();
   });
   it('refill a face before it runs out', async () => {
-    const free = (await faces('WH-03')).find((f) => f.status === 'free')!, last = await lastCommand();
+    const free = (await faces('WH-03')).find((f) => f.status === 'free')!;
     await h.database.db.execute(sql`update inventory.pallets set units = 3 where site_id = 'WH-03' and sku_id = ${free.face} and status = 'picking'`);
     const inventory = h.app.get(InventoryService);
     await h.app.get(UnitOfWork).run((tx) => inventory.refill(tx, 'WH-03', free.face!, false));
     const task = (await h.bootstrap()).tasks.find((t: TaskDto) => t.kind === 'replenish' && t.siteId === 'WH-03')!, stock = await rows<{ id: string; expires_at: string | null }>(sql`select id, expires_at from inventory.pallets where sku_id = ${free.face} and site_id = 'WH-03' and status = 'stored'`);
     const chosen = await pallet(task.palletId);
     for (const s of stock) if (s.expires_at && chosen.expiresAt && new Date(s.expires_at) < new Date(chosen.expiresAt)) expect(freshness(new Date(s.expires_at).toISOString(), 14, Date.now())).not.toBe('good');
-    await workSince(last);
+    await h.settle('WH-03');
     expect(await pallet(task.palletId)).toMatchObject({ status: 'picking', placeId: free.id });
     expect((await faces('WH-03')).find((f) => f.id === free.id)).toMatchObject({ status: 'occupied', palletId: task.palletId });
     await consistent();

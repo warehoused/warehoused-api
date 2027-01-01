@@ -101,12 +101,13 @@ export class StorageService {
     return rankPlaces(await this.free(tx, siteId, 'rack'), await this.aisles(tx, siteId), goods, x, new Map(same.map((s) => [s.aisle ?? '', s.n])), busy);
   }
   /**
-   * A free lane spot. Outbound goods may use half the spots at most, so a truck
-   * that has to unload can always do so and the building never locks up.
+   * A free lane spot. Goods going out never take them all, so a truck that has
+   * to unload can always do so and the building never locks up.
    */
-  async lane(tx: Tx, siteId: string, use: 'in' | 'out', dock: number | null): Promise<string | null> {
+  async lane(tx: Tx, siteId: string, use: 'in' | 'out', dock: number | null, started = false): Promise<string | null> {
     const site = siteLayout(siteId), free = await this.free(tx, siteId, 'lane');
-    if (use === 'out' && free.length <= (site.docks * LANE_SLOTS) / 2) return null;
+    // New orders leave half of the lanes for deliveries. One that has started may use some of that, or several unfinished orders could fill their half and wait for each other.
+    if (use === 'out' && free.length <= (site.docks * LANE_SLOTS) / (started ? 4 : 2)) return null;
     const perDock = new Map<number, number>();
     const spots = free.map((id) => { const p = parsePlace(id); if (p.kind !== 'lane') throw new Error(id); perDock.set(p.dock, (perDock.get(p.dock) ?? 0) + 1); return { id, ...p }; });
     // Next to its truck if possible, otherwise in the emptiest lane.

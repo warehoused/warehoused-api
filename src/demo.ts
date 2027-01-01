@@ -71,8 +71,8 @@ export class DemoService implements OnApplicationBootstrap, OnApplicationShutdow
       this.credentials = await readFile(join(this.config.dataDir, 'demo-credentials.json'), 'utf8').then((text) => JSON.parse(text) as DemoCredentials, () => null);
       if (!this.credentials) this.log.warn('The demo accounts cannot be shown, because demo-credentials.json is missing');
     }
-    // Demo data from before pick faces existed has no pickers, dates or lots, so it is made anew. Accounts stay.
-    const placed = await this.database.db.execute(sql`select 1 from storage.places where face is not null limit 1`) as unknown as { rows: unknown[] };
+    // Demo data from before pallet jacks existed has nobody to pick loose cases, so it is made anew. Accounts stay.
+    const placed = await this.database.db.execute(sql`select 1 from fleet.forklifts where kind = 'jack' limit 1`) as unknown as { rows: unknown[] };
     if (seeded.rows.length && !placed.rows.length && this.config.demo) {
       await this.uow.run((tx) => this.reset(tx));
       this.log.log('Demo stock was rebuilt for this version. Accounts and passwords are unchanged');

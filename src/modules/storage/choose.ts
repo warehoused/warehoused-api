@@ -13,7 +13,7 @@ export function rankPlaces(free: string[], aisles: AisleDto[], goods: Goods, fro
     if (!aisle || place.level > aisle.levels || goods.weightKg > RACK.maxKg[place.level - 1]!) continue;
     const p = placePoint(siteLayout(place.siteId), place), distance = Math.abs(p.x - from) + Math.abs(p.z - RACK.frontZ);
     const reasons = [`${AREA_INFO[goods.area].name} area`, `${Math.round(distance)} m away`];
-    let score = 100 - distance * (goods.speed === 'fast' ? 1.4 : 0.7) - place.level * (goods.speed === 'fast' ? 4 : 1) - (busy?.get(place.aisle) ?? 0) * 30;
+    let score = 100 - distance * (goods.speed === 'fast' ? 1.4 : 0.7) - place.level * (goods.speed === 'fast' ? 4 : 1) - (busy?.get(place.aisle) ?? 0) * 60;
     if (aisle.speed === goods.speed) { score += 14; reasons.push(`${goods.speed[0]!.toUpperCase()}${goods.speed.slice(1)}-moving aisle`); }
     if (sameProduct.get(place.aisle)) { score += 10; reasons.push('Same product in this aisle'); }
     if (goods.weightKg > 450 && place.level <= 2) { score += 6; reasons.push('Low level for a heavy pallet'); }

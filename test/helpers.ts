@@ -63,6 +63,7 @@ export async function start(config: Partial<Config> = {}) {
     const accepted = order.commands.map((c) => c.body).find((c) => c.type === 'order.accepted')!;
     const shipmentId = accepted.shipmentId;
     await work(order);
+    await settle(siteId);
     const reply = await device({ type: 'truck.inbound', truckId, siteId }, { type: 'gate.arrived', truckId, siteId });
     const dock = reply.commands.map((c) => c.body).find((c) => c.type === 'truck.dock' && c.truckId === truckId) as { dockId: string } | undefined;
     return { shipmentId, dockId: dock?.dockId ?? null, reply };
@@ -83,6 +84,14 @@ export async function start(config: Partial<Config> = {}) {
     }
     return seen.map((c) => c.body);
   }
+  /** Finishes the work inside a building, also what was handed out earlier. An aisle takes one vehicle at a time, so one left standing there holds up the rest. */
+  async function settle(siteId: string, report?: Parameters<typeof work>[1]) {
+    for (;;) {
+      const task = (await bootstrap()).tasks.find((t) => t.siteId === siteId && t.status === 'assigned' && !t.dockId);
+      if (!task) return;
+      await work({ results: [], commands: [{ id: 0, body: { type: 'forklift.task', forkliftId: task.forkliftId!, task } }] }, report);
+    }
+  }
   /** Brings a truck with goods from outside to a site's dock. The goods are still on it. */
   async function deliver(truckId: string, siteId: string, pallets: number) {
     const order = await device({ type: 'order.received', truckId, carrier: 'Test', customer: 'Supplier', originSiteId: null, destSiteId: siteId, origin: 'Leeds', destination: siteId, pallets, dueAt: new Date(Date.now() + 36e5).toISOString() });
@@ -92,6 +101,6 @@ export async function start(config: Partial<Config> = {}) {
     return { shipmentId, receiptId: shipmentId.replace('SHP', 'RCP'), dockId, docked: await device({ type: 'dock.arrived', truckId, dockId }) };
   }
   const bootstrap = async () => (await request('GET', '/device/v1/bootstrap', { headers: auth })).body as import('@warehoused/contracts').DeviceBootstrap;
-  return { app, base, database, close, credentials, request, login, cookies, device, arrive, deliver, work, bootstrap, auth };
+  return { app, base, database, close, credentials, request, login, cookies, device, arrive, deliver, work, settle, bootstrap, auth };
 }
 export type Harness = Awaited<ReturnType<typeof start>>;

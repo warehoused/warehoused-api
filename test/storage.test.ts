@@ -1,7 +1,8 @@
 import { sql } from 'drizzle-orm';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { AREAS, parsePlace, RACK, type AisleDto, type AlertDto, type InteriorDto, type MovementDto, type PalletDto, type PlaceDto, type ReceiptDto, type StockLineDto, type Suggestion } from '@warehoused/contracts';
-import { rankPlaces } from '../src/modules/storage/index.js';
+import { rankPlaces, StorageService } from '../src/modules/storage/index.js';
+import { UnitOfWork } from '../src/platform/events.js';
 import { start, type Harness } from './helpers.js';
 
 let h: Harness, manager: string, operator: string;
@@ -149,6 +150,21 @@ describe('aisle configuration', () => {
     expect((await send('PUT', 'aisles/WH-01-E', body(a, { area: 'cooler', levels: 3 }))).body).toMatchObject({ area: 'cooler', levels: 3 });
     expect((await get<{ id: string; capacity: number }[]>('sites')).find((s) => s.id === 'WH-01')!.capacity).toBe(512 - 16);
   });
+});
+
+it('lets an order that has started use more of the lanes than a new one', async () => {
+  const total = (await interior('WH-04')).places.filter((p) => p.kind === 'lane').length, storage = h.app.get(StorageService), undo = new Error('undo');
+  await expect(h.app.get(UnitOfWork).run(async (tx) => {
+    const take = (left: number) => tx.execute(sql`update storage.places set status = case when n <= ${left} then 'free' else 'blocked' end, pallet_id = null
+      from (select id as at, row_number() over (order by id) as n from storage.places where site_id = 'WH-04' and kind = 'lane') x where id = x.at`);
+    await take(total / 2);
+    expect(await storage.lane(tx, 'WH-04', 'out', null)).toBeNull();
+    expect(await storage.lane(tx, 'WH-04', 'out', 0, true)).not.toBeNull();
+    await take(total / 4);
+    expect(await storage.lane(tx, 'WH-04', 'out', 0, true)).toBeNull();
+    expect(await storage.lane(tx, 'WH-04', 'in', null)).not.toBeNull();
+    throw undo;
+  })).rejects.toBe(undo);
 });
 
 describe('access', () => {

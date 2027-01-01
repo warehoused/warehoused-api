@@ -22,11 +22,11 @@ import { suggestForklifts } from './suggest.js';
 
 const MAX_PER_DOCK = 2;
 /** Which equipment does which work. */
-const WORKER: Record<TaskKind, EquipmentKind> = { unload: 'forklift', load: 'forklift', move: 'forklift', putaway: 'reach', pick: 'reach', quarantine: 'reach', replenish: 'reach', check: 'checker', case: 'picker', count: 'picker' };
+const WORKER: Record<TaskKind, EquipmentKind> = { unload: 'forklift', load: 'forklift', move: 'forklift', putaway: 'reach', pick: 'reach', quarantine: 'reach', replenish: 'reach', check: 'checker', case: 'jack', count: 'picker' };
 type Task = typeof tasks.$inferSelect;
 const aisleOf = (spot: Spot | null) => { const p = spot?.type === 'place' ? parsePlace(spot.placeId) : null; return p?.kind === 'rack' ? p.aisle : null; };
-/** Aisles take one vehicle at a time, so a second one may queue and a third does other work. */
-const MAX_PER_AISLE = 2;
+/** There is room for one vehicle in an aisle. When an order waits for more from it, a second one sets off, to arrive as the first leaves. */
+const perAisle = (kind: TaskKind) => (kind === 'pick' ? 2 : 1);
 
 /** Trucks, forklifts and the pallet moves they carry out. */
 @Injectable()
@@ -143,7 +143,7 @@ export class FleetService {
       // Pallets of one shipment wait together.
       const mates = task.shipmentId ? await tx.select({ to: tasks.to }).from(tasks).where(and(eq(tasks.shipmentId, task.shipmentId), inArray(tasks.kind, ['pick', 'case']), sql`${tasks.to} is not null`)).limit(1) : [];
       const mate = mates[0]?.to?.type === 'place' ? parsePlace(mates[0].to.placeId) : null;
-      const lane = await this.storage.lane(tx, task.siteId, 'out', mate?.kind === 'lane' ? mate.dock : null);
+      const lane = await this.storage.lane(tx, task.siteId, 'out', mate?.kind === 'lane' ? mate.dock : null, !!mate);
       // The cases are promised last, when nothing else can stop the task from starting.
       if (task.kind === 'case') { if (!lane || !(task.stops = await this.inventory.planCases(tx, pallet))) return null; }
       return keep(lane);
@@ -165,7 +165,7 @@ export class FleetService {
     for (const t of active) if (t.dockId) load.set(t.dockId, (load.get(t.dockId) ?? 0) + 1);
     const busy = new Map<string, number>(), enter = (t: { from: Spot; to: Spot | null; stops: TaskDto['stops'] }) => { for (const a of new Set([aisleOf(t.from), aisleOf(t.to), ...(t.stops ?? []).map((s) => aisleOf({ type: 'place', placeId: s.placeId }))])) if (a) busy.set(a, (busy.get(a) ?? 0) + 1); };
     active.forEach(enter);
-    const queue = (t: Task) => (t.dockId ? load.get(t.dockId) ?? 0 : busy.get(aisleOf(t.from) ?? aisleOf(t.to) ?? '') ?? 0);
+    const queue = (t: Task) => (t.dockId ? load.get(t.dockId) ?? 0 : Math.max(...[t.from, t.to].map((s) => busy.get(aisleOf(s) ?? '') ?? 0)));
 
     const assign = async (task: Task, forklift: (typeof free)[number]) => {
       pending.splice(pending.indexOf(task), 1);
@@ -186,7 +186,7 @@ export class FleetService {
     for (;;) {
       const kinds = new Set(free.map((f) => f.kind));
       // Trucks with no forklift and empty aisles come first, then second helpers.
-      const task = pending.filter((t) => kinds.has(WORKER[t.kind])).map((t) => ({ t, n: queue(t) })).filter((x) => x.n < (x.t.dockId ? MAX_PER_DOCK : MAX_PER_AISLE))
+      const task = pending.filter((t) => kinds.has(WORKER[t.kind])).map((t) => ({ t, n: queue(t) })).filter((x) => x.n < (x.t.dockId ? MAX_PER_DOCK : perAisle(x.t.kind)))
         .sort((a, b) => b.t.priority - a.t.priority || a.n - b.n)[0]?.t;
       if (!task) return;
       await assign(task, this.nearest(free.filter((f) => f.kind === WORKER[task.kind]), task));
@@ -324,7 +324,7 @@ export async function seedFleet(tx: Tx, rand: () => number) {
     id: `${prefix}-${first + si * n + i}`, siteId: s.id, kind, model: model(i), operator: names[(si * n + i + first) % names.length]!, slot: i,
   })));
   await tx.insert(forklifts).values([
-    ...crew('forklift', 4, 10, 'FL', (i) => (i % 2 ? 'Volt E25' : 'Atlas 30E')), ...crew('reach', 4, 40, 'RT', () => 'Atlas Aisle 12'), ...crew('checker', 1, 70, 'CK', () => 'Goods-in clerk'), ...crew('picker', 2, 80, 'PK', () => 'Volt OP10'),
+    ...crew('forklift', 4, 10, 'FL', (i) => (i % 2 ? 'Volt E25' : 'Atlas 30E')), ...crew('reach', 4, 40, 'RT', () => 'Atlas Aisle 12'), ...crew('checker', 1, 70, 'CK', () => 'Goods-in clerk'), ...crew('picker', 2, 80, 'PK', () => 'Volt OP10'), ...crew('jack', 2, 90, 'PJ', () => 'Volt PJ20'),
   ]);
 }
 export { suggestForklifts } from './suggest.js';
